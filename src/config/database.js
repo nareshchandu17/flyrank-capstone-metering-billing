@@ -23,9 +23,21 @@ function buildSslConfig(env = process.env) {
   const prod = env.NODE_ENV === 'production';
   const dbUrl = (env.DATABASE_URL || '').trim();
   const hasUrl = dbUrl.length > 0;
-  const isLocalUrl = hasUrl && (dbUrl.includes('localhost') || dbUrl.includes('127.0.0.1'));
+  const isLocalOrInternalUrl =
+    hasUrl &&
+    (dbUrl.includes('localhost') ||
+      dbUrl.includes('127.0.0.1') ||
+      dbUrl.includes('@postgres:') ||
+      dbUrl.includes('@postgres/'));
 
-  const useSsl = env.DB_SSL === 'true' || (hasUrl && !isLocalUrl);
+  let useSsl;
+  if (env.DB_SSL !== undefined && env.DB_SSL !== '') {
+    useSsl = env.DB_SSL === 'true';
+  } else {
+    // Auto-detect: external cloud databases require SSL, local or internal container host does not
+    useSsl = hasUrl && !isLocalOrInternalUrl;
+  }
+
   if (!useSsl) {
     return false;
   }

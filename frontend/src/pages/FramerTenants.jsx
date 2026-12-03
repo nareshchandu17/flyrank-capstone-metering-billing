@@ -94,8 +94,12 @@ const FramerTenants = () => {
     try {
       setLoading(true);
       const data = await getTenants();
-      const list = Array.isArray(data) ? data : (data?.data || data?.tenants || []);
-      setTenants(list);
+      const list = Array.isArray(data)
+        ? data
+        : (Array.isArray(data?.data)
+          ? data.data
+          : (Array.isArray(data?.tenants) ? data.tenants : []));
+      setTenants(Array.isArray(list) ? list : []);
     } catch (error) {
       console.error('Error fetching tenants:', error);
       showToast('Failed to load tenants from server', 'error');
@@ -281,11 +285,23 @@ const FramerTenants = () => {
         getTenantMembers(target).catch(() => []),
         getTenantInvitations(target).catch(() => [])
       ]);
-      setMembers(Array.isArray(membersData) ? membersData : (membersData?.data || []));
-      setInvitations(Array.isArray(invitesData) ? invitesData : (invitesData?.data || []));
+      const safeMembers = Array.isArray(membersData)
+        ? membersData
+        : (Array.isArray(membersData?.data)
+          ? membersData.data
+          : (Array.isArray(membersData?.members) ? membersData.members : []));
+      const safeInvites = Array.isArray(invitesData)
+        ? invitesData
+        : (Array.isArray(invitesData?.data)
+          ? invitesData.data
+          : (Array.isArray(invitesData?.invitations) ? invitesData.invitations : []));
+      setMembers(safeMembers);
+      setInvitations(safeInvites);
     } catch (err) {
       console.error('Error fetching members:', err);
       showToast('Failed to load organization members', 'error');
+      setMembers([]);
+      setInvitations([]);
     } finally {
       setLoadingMembers(false);
     }
@@ -699,7 +715,9 @@ const FramerTenants = () => {
             className="text-input-stripi py-1.5 px-3 text-xs font-semibold text-[#0d253d] max-w-xs"
           >
             {(Array.isArray(tenants) ? tenants : []).map(t => (
-              <option key={t.id} value={t.id}>{t.name} ({t.tier || t.plan || 'Free'})</option>
+              <option key={t?.id || Math.random()} value={t?.id || ''}>
+                {t?.name || t?.tenant_name || 'Organization'} ({t?.tier || t?.plan || 'Free'})
+              </option>
             ))}
           </select>
           <button
@@ -764,19 +782,19 @@ const FramerTenants = () => {
                 ))
               ) : (Array.isArray(members) ? members : []).length > 0 ? (
                 (Array.isArray(members) ? members : []).map((member) => (
-                  <tr key={member.id} className="hover:bg-[#f6f9fc] transition-colors">
+                  <tr key={member?.id || member?.user_id || Math.random()} className="hover:bg-[#f6f9fc] transition-colors">
                     <td className="py-4 px-6">
                       <div className="flex items-center gap-3">
-                        {member.picture ? (
+                        {member?.picture ? (
                           <img src={member.picture} alt="" className="w-8 h-8 rounded-full object-cover border border-[#e3e8ee]" />
                         ) : (
                           <div className="w-8 h-8 rounded-full bg-[#D4FF28]/25 text-[#3F6212] font-semibold flex items-center justify-center text-xs border border-[#C4EF1E]/40">
-                            {(member.name || member.email || 'U').charAt(0).toUpperCase()}
+                            {(member?.name || member?.email || 'U').charAt(0).toUpperCase()}
                           </div>
                         )}
                         <div>
-                          <div className="font-medium text-[#0d253d]">{member.name || member.email.split('@')[0]}</div>
-                          <div className="text-xs text-[#64748d] font-mono">{member.email}</div>
+                          <div className="font-medium text-[#0d253d]">{member?.name || (member?.email ? member.email.split('@')[0] : 'User')}</div>
+                          <div className="text-xs text-[#64748d] font-mono">{member?.email || 'No email attached'}</div>
                         </div>
                       </div>
                     </td>
@@ -861,13 +879,13 @@ const FramerTenants = () => {
             <tbody className="divide-y divide-[#e3e8ee]">
               {(Array.isArray(invitations) ? invitations : []).length > 0 ? (
                 (Array.isArray(invitations) ? invitations : []).map((inv) => (
-                  <tr key={inv.id} className="hover:bg-[#f6f9fc] transition-colors">
+                  <tr key={inv?.id || Math.random()} className="hover:bg-[#f6f9fc] transition-colors">
                     <td className="py-3.5 px-6 font-mono text-xs text-[#0d253d] flex items-center gap-2">
                       <Mail className="w-3.5 h-3.5 text-[#4D7C0F]" />
-                      {inv.email}
+                      {inv?.email || 'Unknown email'}
                     </td>
                     <td className="py-3.5 px-6">
-                      <span className="pill-tag-soft text-xs">{inv.role}</span>
+                      <span className="pill-tag-soft text-xs">{inv?.role || 'Developer'}</span>
                     </td>
                     <td className="py-3.5 px-6">
                       <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-xs bg-amber-500/10 text-amber-700">

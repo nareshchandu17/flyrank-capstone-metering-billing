@@ -59,7 +59,7 @@ A production-grade platform for SaaS usage metering, quota enforcement, and auto
 - **Database**: PostgreSQL with connection pooling (`pg`)
 - **Payments**: Stripe Node SDK (Test Mode)
 - **Frontend**: React, Vite, Tailwind CSS, Lucide Icons
-- **Testing**: Jest, Supertest (82 automated tests)
+- **Testing**: Jest, Supertest (69 automated tests across 10 suites)
 - **Money Handling**: Micro-cent integer arithmetic
 
 ---
@@ -108,19 +108,54 @@ npm run dev:all
 
 ## 🧪 Automated Test Suite
 
-Run the full automated test suite covering all 7 modules:
+The test suite consists of **69 automated tests** across **10 test suites** (3 unit suites, 7 real-database integration suites) running under Jest with `--runInBand` and clean test database safety guarantees.
+
+### Test Environment Setup (Real PostgreSQL & Redis)
+
+Integration tests execute against dedicated isolated test containers running PostgreSQL on port `5433` and Redis on port `6380`:
+
 ```bash
-npm test
+# Start test database and redis containers
+npm run test:db:start
+
+# Initialize clean test database schema
+npm run test:db:init
 ```
 
-### Test Suites Included:
-1. `tests/e2eIntegration.test.js`: Full end-to-end release gate testing tenant provisioning, API key management, usage ingestion, cost accuracy, duplicate retries, and test-mode invoicing.
-2. `tests/securityAndRunnability.test.js`: Administrative authentication, tenant scoping, key rotation/revocation, and zero-Stripe startup.
-3. `tests/meteringAndPricing.test.js`: Strict validation, atomic idempotency, conflicting retries (409), concurrency-safe quotas, and token breakdown aggregation.
-4. `tests/billingWorkflow.test.js`: Idempotent invoice creation, uniqueness constraints, Stripe Checkout, webhook lifecycle, and drift reconciliation.
-5. `tests/webhook.test.js`: Stripe webhook tests for valid signatures, invalid signatures, missing headers, and replayed events.
-6. `tests/pricing.test.js`: Pricing calculations and sub-cent micro-unit math.
-7. `tests/meterService.test.js`: Core metering service unit tests.
+### Running Tests
+
+```bash
+# Run the complete test suite (all 10 suites, 69 tests)
+npm test
+
+# Run isolated unit tests (30 tests - zero database dependency)
+npm run test:unit
+
+# Run database & Redis integration tests (39 tests)
+npm run test:integration
+
+# Run CI test execution with coverage report
+npm run test:ci
+
+# Stop test infrastructure containers
+npm run test:db:stop
+```
+
+### Test Suites Breakdown:
+
+#### Unit Test Suites (`tests/unit/` — 30 tests)
+1. `pricing.test.js` (16 tests): Tiered pricing transitions, tier boundaries, micro-cents integer precision, AI token rates, reasoning tokens, and cache discounts.
+2. `metering-validation.test.js` (8 tests): Input validation, positive integer checks, allowed usage types, and UUID formatting.
+3. `permissions.test.js` (6 tests): RBAC permission matrix for Platform Admin, Tenant Owner, Billing Admin, Developer, and Member.
+
+#### Integration Test Suites (`tests/integration/` — 39 tests)
+4. `metering.integration.test.js` (7 tests): Live PostgreSQL ingestion, idempotency deduplication (200), conflicting payload retries (409), 50 parallel identical requests deduplicated, 50 parallel unique events recorded.
+5. `quota.integration.test.js` (3 tests): Exact boundary enforcement (8->1, 9->1, 10->1, 9->2 rejected with 429), 50 concurrent requests against a 10-call limit: exactly 10 accepted, 40 rejected.
+6. `invoices.integration.test.js` (5 tests): Accurate bill generation from usage events, duplicate idempotency via `(tenant_id, billing_period)` constraint, concurrent generation safety, `amount_cents === sum(line_items)`, calendar month boundaries.
+7. `stripe-webhooks.integration.test.js` (7 tests): Missing signature (400), invalid HMAC signature (400), valid session marks processed, duplicate replay deduplicated, concurrent processing conflict (409), failed event retry, stale processing lock recovery.
+8. `auth-rbac.integration.test.js` (6 tests): Missing Bearer token (401), expired JWT (401), invalid signature (401), valid Developer role granted access (200), Developer denied billing access (403), cross-tenant isolation enforcement (Tenant A cannot access Tenant B data, 403).
+9. `api-keys.integration.test.js` (7 tests): Secure key creation returning plaintext secret only once with `sk_live_` format, secret and hash never exposed on list, authenticates usage requests (201), rotation revokes old key and activates new key, revoked keys fail (401), unknown keys fail (401), suspended tenant keys rejected (403).
+10. `rate-limiter.integration.test.js` (4 tests): Distributed Redis rate limiting across two cluster nodes sharing rate counter, fail-closed policy (503) when disconnected, fail-open policy (200), health check (`checkHealth()`).
 
 ---
 

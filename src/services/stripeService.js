@@ -1,3 +1,4 @@
+const crypto = require('crypto');
 const pool = require('../config/database');
 
 class StripeService {
@@ -175,24 +176,43 @@ class StripeService {
     if (!planName) return null;
     const normalizedName = planName.trim();
 
-    if (this._priceIdCache.has(normalizedName)) {
-      return this._priceIdCache.get(normalizedName);
+    // 1. Prioritize database-driven plans.stripe_price_id over environment fallback
+    let dbConfigured = null;
+    try {
+      const planRes = await pool.query(
+        'SELECT stripe_price_id FROM plans WHERE LOWER(name) = LOWER($1) LIMIT 1',
+        [normalizedName]
+      );
+      if (planRes.rows.length > 0 && planRes.rows[0].stripe_price_id) {
+        dbConfigured = String(planRes.rows[0].stripe_price_id).trim();
+      }
+    } catch (err) {
+      console.warn(`[StripeService] Notice: Could not query plans.stripe_price_id for "${normalizedName}": ${err.message}`);
     }
 
-    let rawConfigured = null;
-    if (normalizedName === 'Free') {
-      rawConfigured = (process.env.STRIPE_PRICE_FREE || process.env.STRIPE_PRICE_FREE_ID || '').trim();
-    } else if (normalizedName === 'Pro') {
-      rawConfigured = (process.env.STRIPE_PRICE_PRO || process.env.STRIPE_PRICE_PRO_ID || '').trim();
+    let envConfigured = null;
+    if (normalizedName.toLowerCase() === 'free') {
+      envConfigured = (process.env.STRIPE_PRICE_FREE || process.env.STRIPE_PRICE_FREE_ID || '').trim();
+    } else if (normalizedName.toLowerCase() === 'pro') {
+      envConfigured = (process.env.STRIPE_PRICE_PRO || process.env.STRIPE_PRICE_PRO_ID || '').trim();
+    } else if (normalizedName.toLowerCase() === 'enterprise') {
+      envConfigured = (process.env.STRIPE_PRICE_ENTERPRISE || process.env.STRIPE_PRICE_ENTERPRISE_ID || '').trim();
     }
+
+    const rawConfigured = dbConfigured || envConfigured;
 
     if (!rawConfigured || rawConfigured === 'price_free_plan_id' || rawConfigured === 'price_pro_plan_id') {
       return null;
     }
 
+    const cacheKey = `${normalizedName.toLowerCase()}:${rawConfigured}`;
+    if (this._priceIdCache.has(cacheKey)) {
+      return this._priceIdCache.get(cacheKey);
+    }
+
     // Direct price or plan ID
     if (rawConfigured.startsWith('price_') || rawConfigured.startsWith('plan_')) {
-      this._priceIdCache.set(normalizedName, rawConfigured);
+      this._priceIdCache.set(cacheKey, rawConfigured);
       return rawConfigured;
     }
 
@@ -207,14 +227,14 @@ class StripeService {
             : product.default_price?.id;
 
           if (defaultPriceId) {
-            this._priceIdCache.set(normalizedName, defaultPriceId);
+            this._priceIdCache.set(cacheKey, defaultPriceId);
             return defaultPriceId;
           }
 
           const prices = await stripe.prices.list({ product: rawConfigured, active: true, limit: 1 });
           if (prices.data && prices.data.length > 0) {
             const priceId = prices.data[0].id;
-            this._priceIdCache.set(normalizedName, priceId);
+            this._priceIdCache.set(cacheKey, priceId);
             return priceId;
           }
         } catch (err) {
@@ -223,7 +243,7 @@ class StripeService {
       }
     }
 
-    this._priceIdCache.set(normalizedName, rawConfigured);
+    this._priceIdCache.set(cacheKey, rawConfigured);
     return rawConfigured;
   }
 
@@ -405,10 +425,11 @@ class StripeService {
 
   /**
    * Create a Stripe checkout session for subscription.
-   * Completely enforces tenant scoping and attaches required metadata.
-   * 
+   * Prevents duplicate/concurrent subscriptions by locking the tenant row,
+   * checking active subscriptions, and tracking durable pending checkout sessions.
+   *
    * @param {string} tenantId - Tenant UUID
-   * @param {string} planName - Plan name ('Free' or 'Pro')
+   * @param {string} planName - Plan name ('Free', 'Pro', 'Enterprise')
    * @returns {Object} - Checkout session URL and ID
    */
   async createCheckoutSession(tenantId, planName) {
@@ -419,81 +440,145 @@ class StripeService {
       throw err;
     }
 
-    // 1. Get tenant info
-    const tenantResult = await pool.query(
-      'SELECT id, name, email, stripe_customer_id FROM tenants WHERE id = $1',
-      [tenantId]
-    );
-
-    if (tenantResult.rows.length === 0) {
-      const err = new Error('Tenant not found');
-      err.statusCode = 404;
-      throw err;
-    }
-
-    const tenant = tenantResult.rows[0];
-
     const priceId = (await this.resolvePriceId(planName)) || this.getPriceId(planName);
     if (!priceId) {
-      const err = new Error(`Stripe Price ID for plan "${planName}" is not configured. Ensure STRIPE_PRICE_${planName.toUpperCase()} is configured in .env.`);
+      const err = new Error(`Stripe Price ID for plan "${planName}" is not configured. Ensure STRIPE_PRICE_${planName.toUpperCase()} is configured in .env or plans.stripe_price_id.`);
       err.statusCode = 400;
       throw err;
     }
 
-    // 2. Safely create or reuse Stripe customer
-    const stripeCustomerId = await this.getOrCreateCustomer(tenant);
+    const client = await pool.connect();
+    try {
+      await client.query('BEGIN');
 
-    // 3. URLs from environment configuration
-    let defaultAppUrl = process.env.APP_URL ? process.env.APP_URL.replace(/\/$/, '') : null;
-    if (!defaultAppUrl) {
-      if (process.env.NODE_ENV === 'production') {
-        const err = new Error('Production configuration error: APP_URL must be configured in environment variables for Stripe checkout redirection.');
-        err.statusCode = 500;
+      // 1. Lock tenant row to serialize concurrent checkout creation for the same tenant
+      const tenantResult = await client.query(
+        'SELECT id, name, email, stripe_customer_id FROM tenants WHERE id = $1 FOR UPDATE',
+        [tenantId]
+      );
+
+      if (tenantResult.rows.length === 0) {
+        await client.query('ROLLBACK');
+        const err = new Error('Tenant not found');
+        err.statusCode = 404;
         throw err;
       }
-      defaultAppUrl = 'http://localhost:5173';
-    }
-    const successUrl = process.env.STRIPE_SUCCESS_URL || `${defaultAppUrl}/dashboard?session_id={CHECKOUT_SESSION_ID}&checkout=success`;
-    const cancelUrl = process.env.STRIPE_CANCEL_URL || `${defaultAppUrl}/dashboard?checkout=cancelled`;
 
-    // 4. Stable idempotency key for checkout session creation (scoped per tenant, plan, and hour)
-    const hourBucket = Math.floor(Date.now() / (60 * 60 * 1000));
-    const idempotencyKey = `cs_${tenantId}_${planName}_${hourBucket}`;
+      const tenant = tenantResult.rows[0];
 
-    const session = await stripe.checkout.sessions.create(
-      {
-        customer: stripeCustomerId,
-        payment_method_types: ['card'],
-        line_items: [
-          {
-            price: priceId,
-            quantity: 1,
-          },
-        ],
-        mode: 'subscription',
-        success_url: successUrl,
-        cancel_url: cancelUrl,
-        client_reference_id: tenantId,
-        metadata: {
-          tenant_id: tenantId,
-          plan_name: planName
-        },
-        subscription_data: {
+      // 2. Reject if tenant already has an active/trialing/past_due subscription
+      const activeSubRes = await client.query(
+        `SELECT id, stripe_subscription_id, status
+         FROM subscriptions
+         WHERE tenant_id = $1 AND status IN ('active', 'trialing', 'past_due')
+         LIMIT 1`,
+        [tenantId]
+      );
+
+      if (activeSubRes.rows.length > 0) {
+        await client.query('ROLLBACK');
+        const err = new Error('Tenant already has an active subscription. Use subscription upgrade or billing portal instead.');
+        err.statusCode = 409;
+        throw err;
+      }
+
+      // 3. Check for an unexpired pending checkout session
+      const pendingCheckoutRes = await client.query(
+        `SELECT id, plan_name, stripe_session_id, checkout_url, expires_at
+         FROM checkout_sessions
+         WHERE tenant_id = $1 AND status = 'pending' AND expires_at > CURRENT_TIMESTAMP
+         ORDER BY created_at DESC
+         LIMIT 1`,
+        [tenantId]
+      );
+
+      if (pendingCheckoutRes.rows.length > 0) {
+        const pending = pendingCheckoutRes.rows[0];
+        if (pending.plan_name.toLowerCase() === planName.toLowerCase()) {
+          await client.query('COMMIT');
+          return {
+            url: pending.checkout_url,
+            sessionId: pending.stripe_session_id,
+            reused: true
+          };
+        }
+        await client.query('ROLLBACK');
+        const err = new Error(`A checkout session for plan "${pending.plan_name}" is already pending for this tenant.`);
+        err.statusCode = 409;
+        throw err;
+      }
+
+      // 4. Safely create or reuse Stripe customer
+      const stripeCustomerId = await this.getOrCreateCustomer(tenant);
+
+      // 5. URLs from environment configuration
+      let defaultAppUrl = process.env.APP_URL ? process.env.APP_URL.replace(/\/$/, '') : null;
+      if (!defaultAppUrl) {
+        if (process.env.NODE_ENV === 'production') {
+          await client.query('ROLLBACK');
+          const err = new Error('Production configuration error: APP_URL must be configured in environment variables for Stripe checkout redirection.');
+          err.statusCode = 500;
+          throw err;
+        }
+        defaultAppUrl = 'http://localhost:5173';
+      }
+      const successUrl = process.env.STRIPE_SUCCESS_URL || `${defaultAppUrl}/dashboard?session_id={CHECKOUT_SESSION_ID}&checkout=success`;
+      const cancelUrl = process.env.STRIPE_CANCEL_URL || `${defaultAppUrl}/dashboard?checkout=cancelled`;
+
+      // 6. Unique per-attempt idempotency key (protected by durable checkout_sessions row)
+      const attemptId = crypto.randomUUID ? crypto.randomUUID() : crypto.randomBytes(16).toString('hex');
+      const idempotencyKey = `cs_${tenantId}_${planName}_${attemptId}`;
+
+      const session = await stripe.checkout.sessions.create(
+        {
+          customer: stripeCustomerId,
+          payment_method_types: ['card'],
+          line_items: [
+            {
+              price: priceId,
+              quantity: 1,
+            },
+          ],
+          mode: 'subscription',
+          success_url: successUrl,
+          cancel_url: cancelUrl,
+          client_reference_id: tenantId,
           metadata: {
             tenant_id: tenantId,
             plan_name: planName
+          },
+          subscription_data: {
+            metadata: {
+              tenant_id: tenantId,
+              plan_name: planName
+            }
           }
+        },
+        {
+          idempotencyKey
         }
-      },
-      {
-        idempotencyKey
-      }
-    );
+      );
 
-    return {
-      url: session.url,
-      sessionId: session.id
-    };
+      // 7. Persist durable pending checkout session
+      await client.query(
+        `INSERT INTO checkout_sessions (tenant_id, plan_name, stripe_session_id, checkout_url, status, expires_at)
+         VALUES ($1, $2, $3, $4, 'pending', CURRENT_TIMESTAMP + INTERVAL '24 hours')`,
+        [tenantId, planName, session.id, session.url || null]
+      );
+
+      await client.query('COMMIT');
+
+      return {
+        url: session.url,
+        sessionId: session.id,
+        reused: false
+      };
+    } catch (error) {
+      await client.query('ROLLBACK').catch(() => {});
+      throw error;
+    } finally {
+      client.release();
+    }
   }
 
   /**
@@ -730,14 +815,17 @@ class StripeService {
     }
 
     // 1. Webhook Lifecycle Management & Replay Safety
-    // Lifecycle states: RECEIVED -> PROCESSING -> PROCESSED (on commit) / FAILED (on error)
+    // Lifecycle states: RECEIVED -> PROCESSING (with ownership lease token) -> PROCESSED (on commit) / FAILED (on error)
+    let leaseToken = null;
     if (event.id) {
+      leaseToken = `lease_${Date.now()}_${crypto.randomBytes(8).toString('hex')}`;
+      const STALE_LOCK_TIMEOUT_MS = parseInt(process.env.WEBHOOK_LEASE_TIMEOUT_MS || '300000', 10); // default 5 minutes
       let inserted = false;
       try {
         await pool.query(
-          `INSERT INTO webhook_events(stripe_event_id, event_type, status, attempts, created_at, updated_at)
-           VALUES($1, $2, 'processing', 1, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)`,
-          [event.id, event.type]
+          `INSERT INTO webhook_events(stripe_event_id, event_type, status, attempts, lease_token, created_at, updated_at)
+           VALUES($1, $2, 'processing', 1, $3, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)`,
+          [event.id, event.type, leaseToken]
         );
         inserted = true;
       } catch (insertErr) {
@@ -749,7 +837,7 @@ class StripeService {
       // Conflict detected - this event was received previously
       if (!inserted) {
         const existingResult = await pool.query(
-          `SELECT id, status, attempts, updated_at 
+          `SELECT id, status, attempts, updated_at, lease_token 
            FROM webhook_events 
            WHERE stripe_event_id = $1`,
           [event.id]
@@ -769,7 +857,6 @@ class StripeService {
           // State: PROCESSING -> Check if currently active or stale/timed-out
           if (existing.status === 'processing') {
             const timeSinceUpdate = Date.now() - new Date(existing.updated_at).getTime();
-            const STALE_LOCK_TIMEOUT_MS = 2 * 60 * 1000; // 2 minutes
 
             if (timeSinceUpdate < STALE_LOCK_TIMEOUT_MS) {
               return {
@@ -778,19 +865,20 @@ class StripeService {
                 message: 'Webhook event is currently being processed by another active worker'
               };
             }
-            console.warn(`Webhook event ${event.id} was abandoned in 'processing' state. Attempting atomic stale-lock recovery...`);
+            console.warn(`Webhook event ${event.id} was abandoned in 'processing' state. Attempting atomic stale-lock recovery with ownership token...`);
 
-            // Atomic compare-and-set so two workers cannot both reclaim the same stale event
+            // Atomic compare-and-set with ownership token so two recovery workers cannot collide
             const claimResult = await pool.query(
               `UPDATE webhook_events
                SET status = 'processing',
+                   lease_token = $1,
                    attempts = COALESCE(attempts, 1) + 1,
                    updated_at = CURRENT_TIMESTAMP
-               WHERE stripe_event_id = $1
+               WHERE stripe_event_id = $2
                  AND status = 'processing'
-                 AND updated_at = $2
-               RETURNING id, status, attempts`,
-              [event.id, existing.updated_at]
+                 AND updated_at <= CURRENT_TIMESTAMP - ($3 * INTERVAL '1 millisecond')
+               RETURNING id, status, attempts, lease_token`,
+              [leaseToken, event.id, STALE_LOCK_TIMEOUT_MS]
             );
 
             if (claimResult.rows.length === 0) {
@@ -805,12 +893,13 @@ class StripeService {
             const claimResult = await pool.query(
               `UPDATE webhook_events
                SET status = 'processing',
+                   lease_token = $1,
                    attempts = COALESCE(attempts, 1) + 1,
                    updated_at = CURRENT_TIMESTAMP
-               WHERE stripe_event_id = $1
+               WHERE stripe_event_id = $2
                  AND status = 'failed'
-               RETURNING id, status, attempts`,
-              [event.id]
+               RETURNING id, status, attempts, lease_token`,
+              [leaseToken, event.id]
             );
 
             if (claimResult.rows.length === 0) {
@@ -830,7 +919,11 @@ class StripeService {
       const eventCreated = Number(event.created || 0);
       switch (event.type) {
         case 'checkout.session.completed':
-          result = await this.handleCheckoutSessionCompleted(event.data.object, event.id);
+          result = await this.handleCheckoutSessionCompleted(event.data.object, event.id, eventCreated);
+          break;
+
+        case 'checkout.session.expired':
+          result = await this.handleCheckoutSessionExpired(event.data.object);
           break;
 
         case 'customer.subscription.created':
@@ -844,11 +937,11 @@ class StripeService {
 
         case 'invoice.paid':
         case 'invoice.payment_succeeded':
-          result = await this.handleInvoicePaid(event.data.object);
+          result = await this.handleInvoicePaid(event.data.object, eventCreated);
           break;
 
         case 'invoice.payment_failed':
-          result = await this.handleInvoicePaymentFailed(event.data.object);
+          result = await this.handleInvoicePaymentFailed(event.data.object, eventCreated);
           break;
 
         default:
@@ -872,8 +965,9 @@ class StripeService {
              SET status = 'failed',
                  error_message = $1,
                  updated_at = CURRENT_TIMESTAMP
-             WHERE stripe_event_id = $2`,
-            [failureResult.message || 'Processing returned error', event.id]
+             WHERE stripe_event_id = $2
+               AND (lease_token = $3 OR lease_token IS NULL)`,
+            [failureResult.message || 'Processing returned error', event.id, leaseToken]
           );
         }
         return failureResult;
@@ -881,15 +975,20 @@ class StripeService {
 
       // SUCCESS: Mark PROCESSED only after database transactions commit
       if (event.id) {
-        await pool.query(
+        const updateRes = await pool.query(
           `UPDATE webhook_events 
            SET status = 'processed',
                processed_at = CURRENT_TIMESTAMP,
                updated_at = CURRENT_TIMESTAMP,
                error_message = NULL
-           WHERE stripe_event_id = $1`,
-          [event.id]
+           WHERE stripe_event_id = $1
+             AND (lease_token = $2 OR lease_token IS NULL)
+           RETURNING id`,
+          [event.id, leaseToken]
         );
+        if (updateRes.rows.length === 0) {
+          console.warn(`Webhook worker lease expired for event ${event.id}; another worker took over ownership.`);
+        }
       }
 
       return result;
@@ -904,8 +1003,9 @@ class StripeService {
              SET status = 'failed',
                  error_message = $1,
                  updated_at = CURRENT_TIMESTAMP
-             WHERE stripe_event_id = $2`,
-            [error.message || 'Unknown processing failure', event.id]
+             WHERE stripe_event_id = $2
+               AND (lease_token = $3 OR lease_token IS NULL)`,
+            [error.message || 'Unknown processing failure', event.id, leaseToken]
           );
         } catch (dbErr) {
           console.error('Failed to update webhook event status to failed:', dbErr.message);
@@ -917,12 +1017,48 @@ class StripeService {
   }
 
   /**
+   * Renew the processing lease for a long-running webhook worker
+   * @param {string} stripeEventId 
+   * @param {string} leaseToken 
+   * @returns {Promise<boolean>}
+   */
+  async renewWebhookLease(stripeEventId, leaseToken) {
+    if (!stripeEventId || !leaseToken) return false;
+    const res = await pool.query(
+      `UPDATE webhook_events 
+       SET updated_at = CURRENT_TIMESTAMP 
+       WHERE stripe_event_id = $1 AND lease_token = $2 AND status = 'processing'
+       RETURNING id`,
+      [stripeEventId, leaseToken]
+    );
+    return res.rows.length > 0;
+  }
+
+  /**
+   * Handle checkout.session.expired event
+   */
+  async handleCheckoutSessionExpired(session) {
+    if (!session || !session.id) {
+      return { status: 'ignored', message: 'checkout.session.expired missing session id' };
+    }
+    await pool.query(
+      `UPDATE checkout_sessions
+       SET status = 'expired',
+           updated_at = CURRENT_TIMESTAMP
+       WHERE stripe_session_id = $1 AND status = 'pending'`,
+      [session.id]
+    );
+    return { status: 'processed', message: `Checkout session ${session.id} marked expired` };
+  }
+
+  /**
    * Handle checkout.session.completed event
    * @param {Object} session - Stripe session object
    * @param {string} [eventId] - Optional Stripe event ID
+   * @param {number} [eventCreated=0] - Stripe event.created Unix timestamp for out-of-order protection
    * @returns {Object} - Processing result
    */
-  async handleCheckoutSessionCompleted(session, eventId = null) {
+  async handleCheckoutSessionCompleted(session, eventId = null, eventCreated = 0) {
     const client = await pool.connect();
     const stripe = this.getStripeClient();
 
@@ -953,18 +1089,47 @@ class StripeService {
 
       const planId = planResult.rows[0].id;
 
-      // Check for duplicate already active subscription
+      if (session.id) {
+        await client.query(
+          `UPDATE checkout_sessions
+           SET status = 'completed', updated_at = CURRENT_TIMESTAMP
+           WHERE stripe_session_id = $1`,
+          [session.id]
+        );
+        await client.query(
+          `UPDATE checkout_sessions
+           SET status = 'cancelled', updated_at = CURRENT_TIMESTAMP
+           WHERE tenant_id = $1 AND status = 'pending' AND stripe_session_id <> $2`,
+          [tenantId, session.id]
+        );
+      }
+
+      // Check for out-of-order event or duplicate already active subscription
       if (session.subscription) {
         const existingSub = await client.query(
-          'SELECT id FROM subscriptions WHERE tenant_id = $1 AND stripe_subscription_id = $2 AND status = $3',
-          [tenantId, session.subscription, 'active']
+          'SELECT id, status, last_event_created FROM subscriptions WHERE stripe_subscription_id = $1',
+          [session.subscription]
         );
         if (existingSub.rows.length > 0) {
-          await client.query('ROLLBACK');
-          return {
-            status: 'duplicate',
-            message: 'Subscription already processed'
-          };
+          const existing = existingSub.rows[0];
+          const lastEventCreated = Number(existing.last_event_created || 0);
+
+          // Ignore stale checkout event if a newer subscription event was already processed
+          if (eventCreated > 0 && lastEventCreated > eventCreated) {
+            await client.query('ROLLBACK');
+            return {
+              status: 'ignored',
+              message: `Stale out-of-order checkout session ignored (event=${eventCreated} < recorded=${lastEventCreated})`
+            };
+          }
+
+          if (existing.status === 'active') {
+            await client.query('ROLLBACK');
+            return {
+              status: 'duplicate',
+              message: 'Subscription already processed'
+            };
+          }
         }
       }
 
@@ -989,13 +1154,14 @@ class StripeService {
 
         await client.query(
           `INSERT INTO subscriptions 
-           (tenant_id, stripe_subscription_id, status, plan_id, current_period_start, current_period_end)
-           VALUES ($1, $2, $3, $4, to_timestamp($5), to_timestamp($6))
+           (tenant_id, stripe_subscription_id, status, plan_id, current_period_start, current_period_end, last_event_created)
+           VALUES ($1, $2, $3, $4, to_timestamp($5), to_timestamp($6), $7)
            ON CONFLICT (tenant_id, stripe_subscription_id) DO UPDATE
            SET status = EXCLUDED.status, 
                plan_id = EXCLUDED.plan_id, 
                current_period_start = EXCLUDED.current_period_start,
                current_period_end = EXCLUDED.current_period_end,
+               last_event_created = GREATEST(COALESCE(subscriptions.last_event_created, 0), EXCLUDED.last_event_created),
                updated_at = CURRENT_TIMESTAMP`,
           [
             tenantId,
@@ -1003,7 +1169,8 @@ class StripeService {
             subStatus,
             planId,
             periodStart,
-            periodEnd
+            periodEnd,
+            eventCreated || 0
           ]
         );
       }
@@ -1259,9 +1426,10 @@ class StripeService {
   /**
    * Handle invoice.paid / invoice.payment_succeeded event
    * @param {Object} invoice - Stripe invoice object
+   * @param {number} [eventCreated=0] - Stripe event.created Unix timestamp for out-of-order protection
    * @returns {Object}
    */
-  async handleInvoicePaid(invoice) {
+  async handleInvoicePaid(invoice, eventCreated = 0) {
     const client = await pool.connect();
     try {
       await client.query('BEGIN');
@@ -1318,6 +1486,7 @@ class StripeService {
       }
 
       // If it's a subscription renewal invoice, update subscription current_period
+      // Out-of-order safety: do NOT resurrect canceled subscriptions and do NOT overwrite newer events
       if (invoice.subscription && invoice.lines?.data?.length > 0) {
         const linePeriod = invoice.lines.data[0].period;
         if (linePeriod?.start && linePeriod?.end) {
@@ -1325,10 +1494,12 @@ class StripeService {
             `UPDATE subscriptions 
              SET current_period_start = to_timestamp($1),
                  current_period_end = to_timestamp($2),
-                 status = 'active',
+                 status = CASE WHEN status = 'canceled' THEN status ELSE 'active' END,
+                 last_event_created = GREATEST(COALESCE(last_event_created, 0), $4),
                  updated_at = CURRENT_TIMESTAMP
-             WHERE stripe_subscription_id = $3`,
-            [linePeriod.start, linePeriod.end, invoice.subscription]
+             WHERE stripe_subscription_id = $3
+               AND ($4 = 0 OR COALESCE(last_event_created, 0) <= $4)`,
+            [linePeriod.start, linePeriod.end, invoice.subscription, eventCreated || 0]
           );
         }
       }
@@ -1358,9 +1529,10 @@ class StripeService {
   /**
    * Handle invoice.payment_failed event
    * @param {Object} invoice - Stripe invoice object
+   * @param {number} [eventCreated=0] - Stripe event.created Unix timestamp for out-of-order protection
    * @returns {Object}
    */
-  async handleInvoicePaymentFailed(invoice) {
+  async handleInvoicePaymentFailed(invoice, eventCreated = 0) {
     const client = await pool.connect();
     try {
       await client.query('BEGIN');
@@ -1376,10 +1548,14 @@ class StripeService {
       if (invoice.subscription) {
         const subRes = await client.query(
           `UPDATE subscriptions 
-           SET status = 'past_due', updated_at = CURRENT_TIMESTAMP
+           SET status = 'past_due',
+               last_event_created = GREATEST(COALESCE(last_event_created, 0), $2),
+               updated_at = CURRENT_TIMESTAMP
            WHERE stripe_subscription_id = $1
+             AND ($2 = 0 OR COALESCE(last_event_created, 0) <= $2)
+             AND status != 'canceled'
            RETURNING tenant_id`,
-          [invoice.subscription]
+          [invoice.subscription, eventCreated || 0]
         );
 
         if (subRes.rows.length > 0) {
@@ -1597,4 +1773,6 @@ class StripeService {
   }
 }
 
-module.exports = new StripeService();
+const stripeServiceInstance = new StripeService();
+stripeServiceInstance.StripeService = StripeService;
+module.exports = stripeServiceInstance;

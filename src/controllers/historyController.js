@@ -46,6 +46,7 @@ const getTransactions = async (req, res) => {
         event_type: row.usage_type,
         type: 'usage',
         status: 'completed',
+        amount_cents: costCents,
         amount: `$${(costCents / 100).toFixed(4)}`,
         description: `${row.usage_type === 'api_call' ? 'API Call' : 'AI Token'} usage event (${parseInt(row.quantity, 10).toLocaleString()} units)`
       };

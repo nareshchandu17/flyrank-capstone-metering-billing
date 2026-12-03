@@ -39,6 +39,7 @@ CREATE TABLE IF NOT EXISTS tenants (
     id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
     name VARCHAR(255) NOT NULL,
     email VARCHAR(255) UNIQUE NOT NULL,
+    currency VARCHAR(10) NOT NULL DEFAULT 'usd',
     stripe_customer_id VARCHAR(255),
     plan_id UUID REFERENCES plans(id),
     status VARCHAR(50) DEFAULT 'active',
@@ -60,6 +61,23 @@ CREATE TABLE IF NOT EXISTS subscriptions (
     updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
     UNIQUE(tenant_id, stripe_subscription_id)
 );
+CREATE UNIQUE INDEX IF NOT EXISTS idx_subscriptions_one_active_per_tenant
+    ON subscriptions(tenant_id)
+    WHERE status IN ('active', 'trialing', 'past_due');
+
+-- Durable pending/completed Stripe Checkout sessions to prevent duplicate subscriptions
+CREATE TABLE IF NOT EXISTS checkout_sessions (
+    id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+    tenant_id UUID NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+    plan_name VARCHAR(100) NOT NULL,
+    stripe_session_id VARCHAR(255) UNIQUE NOT NULL,
+    checkout_url TEXT,
+    status VARCHAR(50) NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'completed', 'expired', 'cancelled')),
+    expires_at TIMESTAMP NOT NULL,
+    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+);
+CREATE INDEX IF NOT EXISTS idx_checkout_sessions_tenant_status ON checkout_sessions(tenant_id, status, expires_at);
 
 -- Usage events table
 CREATE TABLE IF NOT EXISTS usage_events (
@@ -84,6 +102,25 @@ CREATE TABLE IF NOT EXISTS usage_alerts (
     UNIQUE(tenant_id, alert_type, billing_period, metric_type)
 );
 
+-- Quota reservations table for multi-step AI inference quota management
+CREATE TABLE IF NOT EXISTS quota_reservations (
+    id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+    tenant_id UUID NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+    idempotency_key VARCHAR(255) NOT NULL,
+    usage_type VARCHAR(50) NOT NULL DEFAULT 'ai_tokens',
+    reserved_units INTEGER NOT NULL CHECK (reserved_units > 0),
+    actual_units INTEGER DEFAULT NULL,
+    status VARCHAR(50) NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'settled', 'released', 'cancelled', 'expired')),
+    expires_at TIMESTAMP NOT NULL,
+    metadata JSONB DEFAULT '{}'::jsonb,
+    response_payload JSONB DEFAULT NULL,
+    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    UNIQUE(tenant_id, idempotency_key)
+);
+CREATE INDEX IF NOT EXISTS idx_quota_reservations_tenant_status ON quota_reservations(tenant_id, status, expires_at);
+CREATE INDEX IF NOT EXISTS idx_quota_reservations_idempotency ON quota_reservations(tenant_id, idempotency_key);
+
 -- Invoices table
 CREATE TABLE IF NOT EXISTS invoices (
     id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
@@ -95,6 +132,7 @@ CREATE TABLE IF NOT EXISTS invoices (
     stripe_payment_intent_id VARCHAR(255),
     hosted_invoice_url TEXT,
     invoice_pdf TEXT,
+    finalized_at TIMESTAMP,
     paid_at TIMESTAMP,
     created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
     updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
@@ -110,6 +148,19 @@ CREATE TABLE IF NOT EXISTS invoice_line_items (
     amount_cents INTEGER NOT NULL
 );
 
+-- Immutable credit notes and adjustments for finalized/paid invoices
+CREATE TABLE IF NOT EXISTS invoice_adjustments (
+    id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+    invoice_id UUID NOT NULL REFERENCES invoices(id) ON DELETE CASCADE,
+    tenant_id UUID NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+    adjustment_type VARCHAR(50) NOT NULL CHECK (adjustment_type IN ('credit_note', 'debit_adjustment')),
+    amount_cents INTEGER NOT NULL,
+    reason TEXT NOT NULL,
+    created_by VARCHAR(255) DEFAULT 'system',
+    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+);
+CREATE INDEX IF NOT EXISTS idx_invoice_adjustments_invoice ON invoice_adjustments(invoice_id);
+
 -- Webhook events table for replay-safe processing with lifecycle (received -> processing -> processed / failed)
 CREATE TABLE IF NOT EXISTS webhook_events (
     id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
@@ -117,6 +168,7 @@ CREATE TABLE IF NOT EXISTS webhook_events (
     event_type VARCHAR(100) NOT NULL,
     status VARCHAR(50) DEFAULT 'received', -- 'received', 'processing', 'processed', 'failed'
     attempts INTEGER DEFAULT 1,
+    lease_token VARCHAR(255),
     error_message TEXT,
     processed_at TIMESTAMP,
     created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
@@ -216,6 +268,7 @@ CREATE INDEX IF NOT EXISTS idx_audit_logs_actor ON audit_logs(actor_sub);
 CREATE INDEX IF NOT EXISTS idx_audit_logs_created_at ON audit_logs(created_at);
 
 -- Idempotent column migrations for existing databases
+ALTER TABLE tenants ADD COLUMN IF NOT EXISTS currency VARCHAR(10) NOT NULL DEFAULT 'usd';
 ALTER TABLE plans ADD COLUMN IF NOT EXISTS allow_overage BOOLEAN DEFAULT false;
 ALTER TABLE api_keys ADD COLUMN IF NOT EXISTS status VARCHAR(20) DEFAULT 'active';
 ALTER TABLE api_keys ADD COLUMN IF NOT EXISTS revoked_at TIMESTAMP;
@@ -224,6 +277,7 @@ ALTER TABLE invoices ADD COLUMN IF NOT EXISTS stripe_invoice_id VARCHAR(255);
 ALTER TABLE invoices ADD COLUMN IF NOT EXISTS stripe_payment_intent_id VARCHAR(255);
 ALTER TABLE invoices ADD COLUMN IF NOT EXISTS hosted_invoice_url TEXT;
 ALTER TABLE invoices ADD COLUMN IF NOT EXISTS invoice_pdf TEXT;
+ALTER TABLE invoices ADD COLUMN IF NOT EXISTS finalized_at TIMESTAMP;
 ALTER TABLE invoices ADD COLUMN IF NOT EXISTS paid_at TIMESTAMP;
 DO $$ 
 BEGIN
@@ -274,16 +328,16 @@ ON CONFLICT (name) DO NOTHING;
 -- Seed initial pricing rules only if not present, never overwriting administrative customizations
 INSERT INTO pricing_rules (category, rule_key, tier_name, rate_cents, billing_unit, unit_multiplier, currency, tier_min_units, tier_max_units, is_active)
 VALUES
-  -- API Calls (standard per-call rate = 1.0000 cent per 1 call)
-  ('api_call', 'tier_1', 'API Calls Tier 1', 1.0000, 'per_call', 1, 'USD', 0, 10000, true),
-  ('api_call', 'tier_2', 'API Calls Tier 2', 1.0000, 'per_call', 1, 'USD', 10001, 50000, true),
-  ('api_call', 'tier_3', 'API Calls Tier 3', 1.0000, 'per_call', 1, 'USD', 50001, NULL, true),
+  -- API Calls (tiered rates per 1,000 calls)
+  ('api_call', 'tier_1', 'API Calls Tier 1', 500.0, 'per_1k_units', 1000, 'USD', 0, 10000, true),
+  ('api_call', 'tier_2', 'API Calls Tier 2', 300.0, 'per_1k_units', 1000, 'USD', 10000, 100000, true),
+  ('api_call', 'tier_3', 'API Calls Tier 3', 150.0, 'per_1k_units', 1000, 'USD', 100000, NULL, true),
 
   -- AI Tokens (rates in cents per 1,000,000 tokens)
-  ('ai_token', 'input', 'AI Input Tokens', 30.0000, 'per_1m_tokens', 1000000, 'USD', 0, NULL, true),
-  ('ai_token', 'cached_input', 'AI Cached Input Tokens', 10.0000, 'per_1m_tokens', 1000000, 'USD', 0, NULL, true),
-  ('ai_token', 'output', 'AI Output Tokens', 60.0000, 'per_1m_tokens', 1000000, 'USD', 0, NULL, true),
-  ('ai_token', 'reasoning', 'AI Reasoning Tokens', 60.0000, 'per_1m_tokens', 1000000, 'USD', 0, NULL, true)
+  ('ai_token', 'input', 'AI Input Tokens', 15.0, 'per_1m_tokens', 1000000, 'USD', 0, NULL, true),
+  ('ai_token', 'cached_input', 'AI Cached Input Tokens', 7.5, 'per_1m_tokens', 1000000, 'USD', 0, NULL, true),
+  ('ai_token', 'output', 'AI Output Tokens', 60.0, 'per_1m_tokens', 1000000, 'USD', 0, NULL, true),
+  ('ai_token', 'reasoning', 'AI Reasoning Tokens', 60.0, 'per_1m_tokens', 1000000, 'USD', 0, NULL, true)
 ON CONFLICT (category, rule_key) DO NOTHING;
 
 -- Function to update updated_at timestamp
@@ -319,3 +373,15 @@ CREATE TRIGGER update_invoices_updated_at BEFORE UPDATE ON invoices
 DROP TRIGGER IF EXISTS update_api_keys_updated_at ON api_keys;
 CREATE TRIGGER update_api_keys_updated_at BEFORE UPDATE ON api_keys
     FOR EACH ROW EXECUTE FUNCTION update_updated_at_column();
+
+-- Schema migrations tracking table
+CREATE TABLE IF NOT EXISTS schema_migrations (
+    version VARCHAR(100) PRIMARY KEY,
+    description TEXT,
+    applied_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
+);
+
+INSERT INTO schema_migrations (version, description)
+VALUES ('20261125_01_pricing_rules_unit_multiplier_v2', 'Migrate legacy billing_unit and backfill unit_multiplier with transactional validation')
+ON CONFLICT (version) DO NOTHING;
+

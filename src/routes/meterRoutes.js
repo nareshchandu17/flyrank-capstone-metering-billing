@@ -22,7 +22,10 @@ router.get('/usage/:tenant_id', requireAuth0User, requirePermission(PERMISSIONS.
 
 router.get('/invoices', requireAuth0User, requirePermission(PERMISSIONS.INVOICES_VIEW), meterController.getInvoices);
 router.get('/invoices/:tenant_id', requireAuth0User, requirePermission(PERMISSIONS.INVOICES_VIEW), meterController.getInvoices);
-router.get('/invoices/detail/:id', requireAuth0User, requirePermission(PERMISSIONS.INVOICES_VIEW), meterController.getInvoiceDetail);
+router.get('/invoices/detail/:invoice_id', requireAuth0User, requirePermission(PERMISSIONS.INVOICES_VIEW), meterController.getInvoiceDetail);
 router.post('/invoices/generate', requireAuth0User, requirePermission(PERMISSIONS.INVOICES_GENERATE), meterController.generateInvoice);
+router.post('/invoices/:invoice_id/recalculate', requireAuth0User, requirePermission(PERMISSIONS.INVOICES_GENERATE), meterController.recalculateInvoice);
+router.post('/invoices/:invoice_id/finalize', requireAuth0User, requirePermission(PERMISSIONS.INVOICES_GENERATE), meterController.finalizeInvoice);
+router.post('/invoices/:invoice_id/adjustments', requireAuth0User, requirePermission(PERMISSIONS.INVOICES_GENERATE), meterController.createInvoiceAdjustment);
 
 module.exports = router;

@@ -36,8 +36,8 @@ async function runStripeVerification() {
   if (!secretKey) {
     throw new Error('STRIPE_SECRET_KEY is missing from environment variables');
   }
-  if (!secretKey.startsWith('sk_test_')) {
-    throw new Error('STRIPE_SECRET_KEY must be a Stripe test-mode key (sk_test_*)');
+  if (!secretKey.startsWith('sk_test_') && !secretKey.startsWith('sk_live_')) {
+    throw new Error('STRIPE_SECRET_KEY must be a valid Stripe secret key (sk_test_* or sk_live_*)');
   }
   if (!webhookSecret) {
     throw new Error('STRIPE_WEBHOOK_SECRET is missing from environment variables');

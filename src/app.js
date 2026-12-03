@@ -1,7 +1,8 @@
 const express = require('express');
 const cors = require('cors');
 const helmet = require('helmet');
-const { apiLimiter } = require('./middleware/rateLimiter');
+const pool = require('./config/database');
+const { apiLimiter, checkRateLimiterHealth } = require('./middleware/rateLimiter');
 const meterRoutes = require('./routes/meterRoutes');
 const stripeRoutes = require('./routes/stripeRoutes');
 const adminRoutes = require('./routes/adminRoutes');
@@ -42,6 +43,46 @@ app.use(cors({
   methods: ['GET', 'POST', 'PUT', 'DELETE', 'OPTIONS'],
   allowedHeaders: ['Content-Type', 'Authorization', 'X-API-Key', 'X-Tenant-ID']
 }));
+
+// Liveness: is the Node.js process alive?
+app.get('/health/live', (req, res) => {
+  res.status(200).json({
+    status: 'alive',
+    timestamp: new Date().toISOString()
+  });
+});
+
+// Readiness: are all required dependencies available?
+app.get('/health/ready', async (req, res) => {
+  let databaseReady = false;
+  let redisReady = false;
+
+  try {
+    await pool.query('SELECT 1');
+    databaseReady = true;
+  } catch (err) {
+    console.error('[Health] PostgreSQL unavailable:', err.message);
+  }
+
+  try {
+    redisReady = await checkRateLimiterHealth();
+  } catch (err) {
+    console.error('[Health] Redis unavailable:', err.message);
+  }
+
+  const ready = databaseReady && redisReady;
+
+  return res.status(ready ? 200 : 503).json({
+    status: ready ? 'ready' : 'not_ready',
+
+    dependencies: {
+      postgres: databaseReady ? 'healthy' : 'unavailable',
+      redis: redisReady ? 'healthy' : 'unavailable'
+    },
+
+    timestamp: new Date().toISOString()
+  });
+});
 
 // 3. Global API Rate Limiting (Applied to all /api routes)
 app.use('/api', apiLimiter);

@@ -465,41 +465,103 @@ class AdminController {
   }
 
   /**
-   * Update a pricing rule
+   * Update a pricing rule with transactional validation before persisting
    * PUT /api/admin/pricing-rules/:id
    */
   async updatePricingRule(req, res) {
+    const client = await pool.connect();
     try {
       const { id } = req.params;
       const { rate_cents, unit_multiplier, tier_min_units, tier_max_units, is_active } = req.body;
 
       const updates = [];
       const values = [];
+      const proposedPatch = {};
       let idx = 1;
 
       if (rate_cents !== undefined) {
+        const parsedRate = Number(rate_cents);
+        if (!Number.isFinite(parsedRate) || parsedRate < 0) {
+          return res.status(400).json({ error: 'Invalid rate_cents: must be a finite non-negative number.' });
+        }
         updates.push(`rate_cents = $${idx++}`);
-        values.push(parseFloat(rate_cents));
+        values.push(parsedRate);
+        proposedPatch.rate_cents = parsedRate;
       }
+
       if (unit_multiplier !== undefined) {
+        const parsedMult = Number(unit_multiplier);
+        if (!Number.isFinite(parsedMult) || parsedMult <= 0) {
+          return res.status(400).json({ error: 'Invalid unit_multiplier: must be a finite positive number.' });
+        }
         updates.push(`unit_multiplier = $${idx++}`);
-        values.push(parseFloat(unit_multiplier));
+        values.push(parsedMult);
+        proposedPatch.unit_multiplier = parsedMult;
       }
+
       if (tier_min_units !== undefined) {
+        if (tier_min_units === null || !Number.isInteger(Number(tier_min_units)) || Number(tier_min_units) < 0) {
+          return res.status(400).json({ error: 'Invalid tier_min_units: must be a non-negative integer.' });
+        }
+        const parsedMin = parseInt(tier_min_units, 10);
         updates.push(`tier_min_units = $${idx++}`);
-        values.push(tier_min_units === null ? null : parseInt(tier_min_units, 10));
+        values.push(parsedMin);
+        proposedPatch.tier_min_units = parsedMin;
       }
+
       if (tier_max_units !== undefined) {
+        let parsedMax = null;
+        if (tier_max_units !== null) {
+          parsedMax = Number(tier_max_units);
+          if (!Number.isInteger(parsedMax) || parsedMax <= 0) {
+            return res.status(400).json({ error: 'Invalid tier_max_units: must be null or a positive integer.' });
+          }
+        }
         updates.push(`tier_max_units = $${idx++}`);
-        values.push(tier_max_units === null ? null : parseInt(tier_max_units, 10));
+        values.push(parsedMax);
+        proposedPatch.tier_max_units = parsedMax;
       }
+
       if (is_active !== undefined) {
+        if (typeof is_active !== 'boolean') {
+          return res.status(400).json({ error: 'Invalid is_active: must be a boolean.' });
+        }
         updates.push(`is_active = $${idx++}`);
-        values.push(Boolean(is_active));
+        values.push(is_active);
+        proposedPatch.is_active = is_active;
       }
 
       if (updates.length === 0) {
         return res.status(400).json({ error: 'No fields provided to update' });
+      }
+
+      await client.query('BEGIN');
+
+      const allRulesRes = await client.query('SELECT * FROM pricing_rules FOR UPDATE');
+      const targetRule = allRulesRes.rows.find(r => r.id === id);
+      if (!targetRule) {
+        await client.query('ROLLBACK');
+        return res.status(404).json({ error: 'Pricing rule not found' });
+      }
+
+      const updatedTarget = { ...targetRule, ...proposedPatch };
+      if (updatedTarget.category === 'ai_token' && Number(updatedTarget.unit_multiplier) < 1000) {
+        await client.query('ROLLBACK');
+        return res.status(400).json({
+          error: `Invalid unit_multiplier for AI token rule "${updatedTarget.rule_key}": must be at least 1000.`
+        });
+      }
+
+      // Simulate full active rule set and validate contiguity, bounds, and completeness before persisting
+      const simulatedActiveRules = allRulesRes.rows
+        .map(r => (r.id === id ? updatedTarget : r))
+        .filter(r => r.is_active !== false);
+
+      try {
+        pricingService.validatePricingRules(simulatedActiveRules);
+      } catch (validationErr) {
+        await client.query('ROLLBACK');
+        return res.status(400).json({ error: validationErr.message });
       }
 
       updates.push(`updated_at = CURRENT_TIMESTAMP`);
@@ -512,17 +574,18 @@ class AdminController {
         RETURNING *
       `;
 
-      const result = await pool.query(query, values);
-      if (result.rows.length === 0) {
-        return res.status(404).json({ error: 'Pricing rule not found' });
-      }
+      const result = await client.query(query, values);
+      await client.query('COMMIT');
 
       pricingService.invalidateCache();
 
       res.status(200).json({ success: true, rule: result.rows[0] });
     } catch (error) {
+      await client.query('ROLLBACK').catch(() => {});
       console.error('Error updating pricing rule:', error);
       res.status(500).json({ error: 'Failed to update pricing rule' });
+    } finally {
+      client.release();
     }
   }
 }

@@ -26,7 +26,7 @@ function resolveFailurePolicy(env = process.env) {
 function createRateLimiters(options = {}) {
   const env = options.env || process.env;
   const isProduction = env.NODE_ENV === 'production';
-  const redisUrl = (env.REDIS_URL || '').trim();
+  const redisUrl = (options.redisUrl || env.REDIS_URL || '').trim();
   const failurePolicy = options.failurePolicy || resolveFailurePolicy(env);
 
   if (!VALID_FAILURE_POLICIES.has(failurePolicy)) {
@@ -35,10 +35,16 @@ function createRateLimiters(options = {}) {
     );
   }
 
+  if (isProduction && failurePolicy !== 'fail-closed') {
+    throw new Error(
+      'FATAL CONFIGURATION ERROR: Production rate limiting must use fail-closed policy.'
+    );
+  }
+
   const state = {
     mode: 'memory',
     failurePolicy,
-    redisConfigured: Boolean(redisUrl),
+    redisConfigured: Boolean(redisUrl || options.redisClient),
     redisConnected: false,
     lastError: null,
     errorCount: 0,
@@ -47,7 +53,7 @@ function createRateLimiters(options = {}) {
 
   let storeFactory = options.storeFactory || null;
 
-  if (isProduction && !redisUrl && !storeFactory) {
+  if (isProduction && !redisUrl && !options.redisClient && !storeFactory) {
     throw new Error(
       'FATAL CONFIGURATION ERROR: REDIS_URL is required in production for distributed rate limiting.'
     );
@@ -58,14 +64,15 @@ function createRateLimiters(options = {}) {
     state.client = client;
     if (typeof client.on === 'function') {
       client.on('connect', () => {
-        state.redisConnected = true;
-        state.lastError = null;
-        console.log('[RateLimiter] Redis connected for distributed rate limiting.');
+        state.redisConnected = false;
+        console.log('[RateLimiter] Redis transport connected; waiting for ready.');
       });
 
       client.on('ready', () => {
         state.redisConnected = true;
         state.lastError = null;
+
+        console.log('[RateLimiter] Redis is ready.');
       });
 
       client.on('close', () => {
@@ -78,26 +85,37 @@ function createRateLimiters(options = {}) {
         console.warn('[RateLimiter] Redis reconnecting...');
       });
 
+      client.on('end', () => {
+        state.redisConnected = false;
+        console.error('[RateLimiter] Redis connection ended.');
+      });
+
       client.on('error', (err) => {
         state.redisConnected = false;
         state.errorCount += 1;
         state.lastError = err ? err.message : 'Unknown Redis error';
-        console.error('[RateLimiter] Redis connection error:', state.lastError);
+
+        console.error('[RateLimiter] Redis error:', state.lastError);
       });
     }
 
-    if (client.status === 'ready' || client.status === 'connect') {
+    if (client.status === 'ready') {
       state.redisConnected = true;
     }
   };
 
-  if (redisUrl && !storeFactory) {
+  if ((redisUrl || options.redisClient) && !storeFactory) {
     try {
       const { RedisStore } = require('rate-limit-redis');
       const IORedis = require('ioredis');
       const client = options.redisClient || new IORedis(redisUrl, {
         enableOfflineQueue: failurePolicy === 'fail-open',
         maxRetriesPerRequest: 2,
+        connectTimeout: 5000,
+
+        retryStrategy: (attempt) => {
+          return Math.min(attempt * 250, 3000);
+        }
       });
 
       state.mode = 'redis';
@@ -149,7 +167,17 @@ function createRateLimiters(options = {}) {
 
     // Enforce explicit fail-open / fail-closed policy on store or Redis unavailability
     return (req, res, next) => {
-      if (state.mode === 'redis' && options.enforceConnectionCheck && !state.redisConnected) {
+      const shouldCheckConnection =
+        isProduction || options.enforceConnectionCheck === true;
+
+      if (
+        state.mode === 'redis' &&
+        shouldCheckConnection &&
+        (
+          !state.redisConnected ||
+          (state.client && state.client.status !== 'ready')
+        )
+      ) {
         state.errorCount += 1;
         console.error(
           `[RateLimiter] Redis unavailable (${state.lastError || 'disconnected'}); applying ${failurePolicy} policy.`
@@ -157,9 +185,10 @@ function createRateLimiters(options = {}) {
         if (failurePolicy === 'fail-closed') {
           return res.status(503).json({
             error: 'Service Unavailable',
-            message: 'Rate limiting service is temporarily unavailable.',
+            message: 'Rate limiting service is temporarily unavailable.'
           });
         }
+
         return next();
       }
 
@@ -245,8 +274,96 @@ function createRateLimiters(options = {}) {
       }
     },
     close: async () => {
-      if (state.client && typeof state.client.quit === 'function') {
-        await state.client.quit();
+      if (state.client) {
+        try {
+          if (state.client.status === 'ready') {
+            await state.client.quit();
+          } else if (typeof state.client.disconnect === 'function') {
+            state.client.disconnect();
+          }
+        } catch (_) {
+          if (typeof state.client.disconnect === 'function') {
+            state.client.disconnect();
+          }
+        }
+      }
+    },
+    waitForReady: async (timeoutMs = 15000) => {
+      const client = state.client;
+
+      if (!client) {
+        throw new Error('Redis client is not configured.');
+      }
+
+      if (client.status === 'ready') {
+        state.redisConnected = true;
+        return;
+      }
+
+      await new Promise((resolve, reject) => {
+        let settled = false;
+
+        const cleanup = () => {
+          clearTimeout(timer);
+          client.removeListener('ready', onReady);
+          client.removeListener('end', onEnd);
+        };
+
+        const finish = (error) => {
+          if (settled) return;
+
+          settled = true;
+          cleanup();
+
+          if (error) {
+            reject(error);
+          } else {
+            resolve();
+          }
+        };
+
+        const onReady = () => {
+          state.redisConnected = true;
+          state.lastError = null;
+          finish();
+        };
+
+        const onEnd = () => {
+          state.redisConnected = false;
+          finish(new Error('Redis connection ended before becoming ready.'));
+        };
+
+        const timer = setTimeout(() => {
+          finish(
+            new Error(`Redis did not become ready within ${timeoutMs}ms.`)
+          );
+        }, timeoutMs);
+
+        client.on('ready', onReady);
+        client.on('end', onEnd);
+
+        // Avoid missing a ready event between the first check and listener setup.
+        if (client.status === 'ready') {
+          onReady();
+        }
+      });
+    },
+    checkHealth: async () => {
+      const client = state.client;
+
+      if (!client || client.status !== 'ready' || !state.redisConnected) {
+        return false;
+      }
+
+      try {
+        const response = await client.ping();
+
+        return response === 'PONG';
+      } catch (err) {
+        state.redisConnected = false;
+        state.lastError = err.message;
+
+        return false;
       }
     },
   };
@@ -260,6 +377,8 @@ module.exports = {
   ingestionLimiter: defaultLimiters.ingestionLimiter,
   getRateLimiterStatus: defaultLimiters.getStatus,
   closeRateLimiter: defaultLimiters.close,
+  waitForRateLimiterReady: defaultLimiters.waitForReady,
+  checkRateLimiterHealth: defaultLimiters.checkHealth,
   createRateLimiters,
   resolveFailurePolicy,
 };

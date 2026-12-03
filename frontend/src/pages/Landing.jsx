@@ -189,6 +189,7 @@ export default function Landing() {
             flexprice
           </a>
           <nav className="navlinks" aria-label="Primary">
+            <a href="#how-it-works">How It Works</a>
             <a href="#define">Define</a>
             <a href="#track">Track</a>
             <a href="#limits">Quotas</a>
@@ -223,7 +224,7 @@ export default function Landing() {
                       <path d="M1 7h12M8 2l5 5-5 5" stroke="currentColor" strokeWidth="1.5" />
                     </svg>
                   </Link>
-                  <a className="btn sec" href="#define">See how events work</a>
+                  <a className="btn sec" href="#how-it-works">See how it works</a>
                 </div>
               </div>
             </div>
@@ -353,6 +354,9 @@ export default function Landing() {
             </div>
           </div>
         </section>
+
+        {/* Section: How It Works */}
+
 
         {/* Section: Define */}
         <section className="sec" id="define">
@@ -508,9 +512,9 @@ export default function Landing() {
 
       </div>
 
-      {/* Interactive Framer Footer with Halftone Sunrise Field */ }
-     <InteractiveFooter />
+      {/* Interactive Framer Footer with Halftone Sunrise Field */}
+      <InteractiveFooter />
     </div >
-  
+
   );
 }

@@ -9,6 +9,31 @@
 
 class AIService {
   /**
+   * Estimate prompt tokens using standard BPE word/punctuation tokenizer.
+   * @param {string} prompt
+   * @returns {number} Estimated token count (minimum 1)
+   */
+  estimatePromptTokens(prompt) {
+    if (!prompt || typeof prompt !== 'string') return 0;
+    const tokenRegex = /[A-Z]{2,}(?![a-z])|[A-Z][a-z]+|[a-z]+|[0-9]+|[^\s\w]/g;
+    const matches = prompt.match(tokenRegex) || [];
+    return Math.max(1, matches.length);
+  }
+
+  /**
+   * Estimate token budget for upfront quota reservation:
+   * Prompt tokens + requested max_tokens (or default 1024).
+   * @param {string} prompt
+   * @param {Object} options
+   * @returns {number} Total token budget to reserve
+   */
+  estimateTokenBudget(prompt, options = {}) {
+    const promptTokens = this.estimatePromptTokens(prompt);
+    const maxTokens = Math.max(16, parseInt(options.max_tokens, 10) || 1024);
+    return promptTokens + maxTokens;
+  }
+
+  /**
    * Determine available AI provider based on environment variables
    */
   getProvider() {

@@ -268,19 +268,30 @@ export const getUsageHistory = async (params = {}) => {
       if (!activeTenantId) return [];
       try {
         const fallback = await api.get('/history/transactions', { params });
-        return (fallback.data.data || fallback.data || []).map(item => ({
-          id: item.id,
-          tenant: item.tenant_name || item.tenant_id,
-          metric: item.usage_type === 'api_call' ? 'API Calls' : 'AI Tokens',
-          value: item.quantity,
-          unit: item.usage_type === 'api_call' ? 'requests' : 'tokens',
-          date: item.created_at ? new Date(item.created_at).toLocaleDateString() : '',
-          time: item.created_at ? new Date(item.created_at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) : '',
-          cost: (item.amount_cents ? (item.amount_cents / 100).toFixed(2) : '0.00'),
-          cost_formatted: `$${(item.amount_cents ? (item.amount_cents / 100).toFixed(2) : '0.00')}`,
-          usage_type: item.usage_type,
-          metadata: item.metadata
-        }));
+        return (fallback.data.data || fallback.data || []).map(item => {
+          const costDollars = item.amount_cents != null
+            ? Number(item.amount_cents) / 100
+            : (item.amount ? parseFloat(String(item.amount).replace('$', '')) || 0 : 0);
+
+          return {
+            id: item.id,
+            tenant: item.tenant_name || item.tenant_id,
+            tenant_name: item.tenant_name || item.tenant_id,
+            tenant_id: item.tenant_id,
+            metric: item.usage_type === 'api_call' ? 'API Calls' : 'AI Tokens',
+            value: item.quantity,
+            quantity: item.quantity,
+            unit: item.usage_type === 'api_call' ? 'requests' : 'tokens',
+            created_at: item.created_at,
+            date: item.created_at ? new Date(item.created_at).toLocaleDateString() : '',
+            time: item.created_at ? new Date(item.created_at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) : '',
+            cost: costDollars.toFixed(4),
+            cost_formatted: `$${costDollars.toFixed(4)}`,
+            usage_type: item.usage_type,
+            idempotency_key: item.idempotency_key,
+            metadata: item.metadata
+          };
+        });
       } catch {
         return [];
       }
@@ -296,13 +307,14 @@ export const recordUsage = async (usageData) => {
 
 export const exportUsageToCsv = (events, filename = 'usage_export.csv') => {
   if (!events || events.length === 0) return;
-  const headers = ['ID', 'Tenant', 'Type', 'Quantity', 'Date'];
+  const headers = ['ID', 'Tenant', 'Type', 'Quantity', 'Cost', 'Date'];
   const rows = events.map(e => [
     e.id,
-    e.tenant_name || e.tenant_id,
-    e.usage_type,
-    e.quantity,
-    e.created_at
+    `"${String(e.tenant_name || e.tenant || e.tenant_id || '').replace(/"/g, '""')}"`,
+    e.usage_type || e.metric || '',
+    e.quantity ?? e.value ?? 0,
+    e.cost_formatted || `$${(Number(e.cost) || 0).toFixed(4)}`,
+    e.created_at || [e.date, e.time].filter(Boolean).join(' ')
   ]);
   const csvContent = [headers.join(','), ...rows.map(r => r.join(','))].join('\n');
   const blob = new Blob([csvContent], { type: 'text/csv;charset=utf-8;' });

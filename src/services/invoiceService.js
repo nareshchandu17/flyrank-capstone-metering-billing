@@ -2,6 +2,7 @@ const pool = require('../config/database');
 const stripeService = require('./stripeService');
 const {
   PRICING_CONFIG,
+  pricingService,
   calculateAPICallCost,
   calculateTokenCost,
   getBillingPeriodDates,
@@ -18,48 +19,13 @@ class InvoiceService {
   }
 
   /**
-   * Generate an invoice for a tenant and billing period.
-   * Completely idempotent: protected by UNIQUE(tenant_id, billing_period).
-   * 
-   * @param {string} tenantId - Tenant UUID
-   * @param {string} [billingPeriod] - 'YYYY-MM' (defaults to current month)
-   * @param {Object} [options] - Additional generation options
-   * @returns {Promise<Object>} - The generated or existing invoice with line items
+   * Compute line items and total cents for a tenant and billing period from usage_events.
+   * Shared by initial invoice generation, draft recalculation, and pre-finalization freeze.
+   * @private
    */
-  async generateInvoice(tenantId, billingPeriod, options = {}) {
-    if (!tenantId) {
-      throw new Error('Tenant ID is required');
-    }
-
-    const period = billingPeriod || getCurrentBillingPeriod();
-    if (!isValidBillingPeriod(period)) {
-      throw new Error(`Invalid billing period: ${period}. Format must be YYYY-MM`);
-    }
-
+  async _computePeriodLineItems(tenantId, period, options = {}) {
     const { startDate, endDate } = getBillingPeriodDates(period);
 
-    // 1. Idempotency Check: check if invoice already exists
-    const existing = await pool.query(
-      `SELECT * FROM invoices WHERE tenant_id = $1 AND billing_period = $2`,
-      [tenantId, period]
-    );
-
-    if (existing.rows.length > 0) {
-      const existingInvoice = existing.rows[0];
-      const lineItemsResult = await pool.query(
-        'SELECT * FROM invoice_line_items WHERE invoice_id = $1 ORDER BY id ASC',
-        [existingInvoice.id]
-      );
-      existingInvoice.line_items = lineItemsResult.rows;
-      existingInvoice.amount_dollars = (existingInvoice.amount_cents / 100).toFixed(2);
-      return {
-        status: 'existing',
-        message: 'Invoice already generated for this billing period',
-        invoice: existingInvoice
-      };
-    }
-
-    // 2. Fetch tenant & plan details
     const tenantResult = await pool.query(
       `SELECT t.id, t.name, t.email, t.currency, t.stripe_customer_id, t.status as tenant_status,
               p.id as plan_id, p.name as plan_name, p.api_calls_limit, p.ai_tokens_limit, p.allow_overage,
@@ -77,7 +43,6 @@ class InvoiceService {
     const tenant = tenantResult.rows[0];
     const planConfig = PRICING_CONFIG.plans[tenant.plan_name] || (PRICING_CONFIG.plans ? PRICING_CONFIG.plans.Free : {});
 
-    // 3. Query usage events in the billing period
     const aggregationQuery = `
       SELECT 
         usage_type,
@@ -119,11 +84,8 @@ class InvoiceService {
       }
     });
 
-    // 4. Construct accurate line items
     const lineItems = [];
 
-    // Check if tenant has an active recurring Stripe subscription
-    // Checkout already creates the recurring subscription charge, so usage invoices must not repeat that charge!
     const activeSubRes = await pool.query(
       "SELECT id, stripe_subscription_id FROM subscriptions WHERE tenant_id = $1 AND status = 'active' AND stripe_subscription_id IS NOT NULL",
       [tenantId]
@@ -143,17 +105,18 @@ class InvoiceService {
       });
     }
 
-    // API Calls Usage
     const apiCallCost = calculateAPICallCost(apiCallsUsed);
     if (apiCallsUsed > 0) {
+      const apiRules = pricingService.getCachedRules('api_call');
+      const tier1 = apiRules.find(r => Number(r.tier_min_units) === 0);
+      const apiRateLabel = tier1 ? ` (${pricingService.formatRuleRateLabel(tier1)} base)` : '';
       lineItems.push({
-        description: `API Calls Usage (${apiCallsUsed.toLocaleString()} calls)`,
+        description: `API Calls Usage (${apiCallsUsed.toLocaleString()} calls${apiRateLabel})`,
         quantity: apiCallsUsed,
         amount_cents: apiCallCost
       });
     }
 
-    // AI Token components calculated accurately with micro-cent precision from dynamic pricing rules
     const inputExact = calculateTokenCost('input', inputTokens, { exact: true });
     const cachedExact = calculateTokenCost('cached_input', cachedInputTokens, { exact: true });
     const outputExact = calculateTokenCost('output', outputTokens, { exact: true });
@@ -162,29 +125,29 @@ class InvoiceService {
     const totalAiCostExact = inputExact + cachedExact + outputExact + reasoningExact;
     const totalAiCents = totalAiCostExact > 0 && totalAiCostExact < 1 ? 1 : Math.round(totalAiCostExact);
 
-    // Build line items matching the total exactly
     if (totalAiCostExact > 0) {
       const inputCents = Math.round(inputExact);
       const cachedCents = Math.round(cachedExact);
       const outputCents = Math.round(outputExact);
       const reasoningCents = Math.round(reasoningExact);
 
-      // If items round to 0 individually but total > 0, attribute to primary component
       let allocated = 0;
 
       if (inputTokens > 0) {
         const amt = inputCents > 0 ? inputCents : (totalAiCents > 0 && allocated === 0 ? 1 : 0);
         allocated += amt;
+        const inputRateLabel = pricingService.formatRuleRateLabel(pricingService.findTokenRule('input'));
         lineItems.push({
-          description: `AI Input Tokens (${inputTokens.toLocaleString()} tokens @ $0.30/1M)`,
+          description: `AI Input Tokens (${inputTokens.toLocaleString()} tokens @ ${inputRateLabel})`,
           quantity: inputTokens,
           amount_cents: amt
         });
       }
 
       if (cachedInputTokens > 0) {
+        const cachedRateLabel = pricingService.formatRuleRateLabel(pricingService.findTokenRule('cached_input'));
         lineItems.push({
-          description: `AI Cached Input Tokens (${cachedInputTokens.toLocaleString()} tokens @ $0.10/1M)`,
+          description: `AI Cached Input Tokens (${cachedInputTokens.toLocaleString()} tokens @ ${cachedRateLabel})`,
           quantity: cachedInputTokens,
           amount_cents: cachedCents
         });
@@ -192,8 +155,9 @@ class InvoiceService {
       }
 
       if (outputTokens > 0) {
+        const outputRateLabel = pricingService.formatRuleRateLabel(pricingService.findTokenRule('output'));
         lineItems.push({
-          description: `AI Output Tokens (${outputTokens.toLocaleString()} tokens @ $0.60/1M)`,
+          description: `AI Output Tokens (${outputTokens.toLocaleString()} tokens @ ${outputRateLabel})`,
           quantity: outputTokens,
           amount_cents: outputCents
         });
@@ -201,8 +165,9 @@ class InvoiceService {
       }
 
       if (reasoningTokens > 0) {
+        const reasoningRateLabel = pricingService.formatRuleRateLabel(pricingService.findTokenRule('reasoning'));
         lineItems.push({
-          description: `AI Reasoning Tokens (${reasoningTokens.toLocaleString()} tokens @ $0.60/1M)`,
+          description: `AI Reasoning Tokens (${reasoningTokens.toLocaleString()} tokens @ ${reasoningRateLabel})`,
           quantity: reasoningTokens,
           amount_cents: reasoningCents
         });
@@ -210,7 +175,6 @@ class InvoiceService {
       }
     }
 
-    // If tenant had zero usage and base price is zero, add 1 informational line item
     if (lineItems.length === 0) {
       lineItems.push({
         description: `${tenant.plan_name} Plan Base Usage (${period})`,
@@ -220,21 +184,72 @@ class InvoiceService {
     }
 
     const totalAmountCents = lineItems.reduce((sum, item) => sum + item.amount_cents, 0);
+    return { tenant, lineItems, totalAmountCents };
+  }
 
-    // 5. Atomic DB Insertion with conflict safety
+  /**
+   * Generate an invoice for a tenant and billing period.
+   * Supports lifecycle: OPEN -> DRAFT -> FINALIZED -> PAID.
+   * - If invoice does not exist, creates it in 'draft' (or 'open' / 'finalized' if requested).
+   * - If invoice exists in 'open'/'draft' and options.recalculate is true, recalculates line items.
+   * - If invoice is finalized/paid, recalculation is rejected (must use credit_note / adjustment).
+   *
+   * @param {string} tenantId - Tenant UUID
+   * @param {string} [billingPeriod] - 'YYYY-MM' (defaults to current month)
+   * @param {Object} [options] - Additional generation options
+   * @returns {Promise<Object>} - The generated, recalculated, or existing invoice with line items
+   */
+  async generateInvoice(tenantId, billingPeriod, options = {}) {
+    if (!tenantId) {
+      throw new Error('Tenant ID is required');
+    }
+
+    const period = billingPeriod || getCurrentBillingPeriod();
+    if (!isValidBillingPeriod(period)) {
+      throw new Error(`Invalid billing period: ${period}. Format must be YYYY-MM`);
+    }
+
+    // 1. Check if invoice already exists
+    const existing = await pool.query(
+      `SELECT * FROM invoices WHERE tenant_id = $1 AND billing_period = $2`,
+      [tenantId, period]
+    );
+
+    if (existing.rows.length > 0) {
+      const existingInvoice = existing.rows[0];
+      if (options.recalculate === true) {
+        return this.recalculateDraftInvoice(existingInvoice.id, tenantId, options);
+      }
+
+      const fullExisting = await this.getInvoiceById(existingInvoice.id, tenantId);
+      return {
+        status: 'existing',
+        message: 'Invoice already generated for this billing period',
+        invoice: fullExisting
+      };
+    }
+
+    // 2. Compute line items for period
+    const { tenant, lineItems, totalAmountCents } = await this._computePeriodLineItems(tenantId, period, options);
+
+    // 3. Atomic DB Insertion with conflict safety
     const client = await pool.connect();
     let invoiceId;
-    let initialStatus = 'pending';
+    const allowedInitial = new Set(['open', 'draft', 'finalized']);
+    const initialStatus = options.finalize === true
+      ? 'finalized'
+      : (allowedInitial.has(options.status) ? options.status : 'draft');
+    const finalizedAt = initialStatus === 'finalized' ? new Date() : null;
 
     try {
       await client.query('BEGIN');
 
       const insertInvoiceResult = await client.query(
-        `INSERT INTO invoices (tenant_id, billing_period, amount_cents, status)
-         VALUES ($1, $2, $3, $4)
+        `INSERT INTO invoices (tenant_id, billing_period, amount_cents, status, finalized_at)
+         VALUES ($1, $2, $3, $4, $5)
          ON CONFLICT (tenant_id, billing_period) DO NOTHING
          RETURNING id, created_at, updated_at`,
-        [tenantId, period, totalAmountCents, initialStatus]
+        [tenantId, period, totalAmountCents, initialStatus, finalizedAt]
       );
 
       // Handle race condition where another request created the invoice concurrently
@@ -244,23 +259,16 @@ class InvoiceService {
           'SELECT * FROM invoices WHERE tenant_id = $1 AND billing_period = $2',
           [tenantId, period]
         );
-        const winnerInvoice = winner.rows[0];
-        const items = await pool.query(
-          'SELECT * FROM invoice_line_items WHERE invoice_id = $1 ORDER BY id ASC',
-          [winnerInvoice.id]
-        );
-        winnerInvoice.line_items = items.rows;
-        winnerInvoice.amount_dollars = (winnerInvoice.amount_cents / 100).toFixed(2);
+        const fullWinner = await this.getInvoiceById(winner.rows[0].id, tenantId);
         return {
           status: 'existing',
           message: 'Invoice already generated for this billing period',
-          invoice: winnerInvoice
+          invoice: fullWinner
         };
       }
 
       invoiceId = insertInvoiceResult.rows[0].id;
 
-      // Insert line items
       for (const item of lineItems) {
         await client.query(
           `INSERT INTO invoice_line_items (invoice_id, description, quantity, amount_cents)
@@ -487,6 +495,254 @@ class InvoiceService {
   }
 
   /**
+   * Recalculate an OPEN or DRAFT invoice with latest usage_events.
+   * Rejects with 409 Conflict if the invoice has already been finalized or paid.
+   */
+  async recalculateDraftInvoice(invoiceId, tenantId = null, options = {}) {
+    const client = await pool.connect();
+    try {
+      await client.query('BEGIN');
+
+      const lockQuery = tenantId
+        ? 'SELECT * FROM invoices WHERE id = $1 AND tenant_id = $2 FOR UPDATE'
+        : 'SELECT * FROM invoices WHERE id = $1 FOR UPDATE';
+      const lockParams = tenantId ? [invoiceId, tenantId] : [invoiceId];
+      const invRes = await client.query(lockQuery, lockParams);
+
+      if (invRes.rows.length === 0) {
+        await client.query('ROLLBACK');
+        const err = new Error('Invoice not found');
+        err.statusCode = 404;
+        throw err;
+      }
+
+      const invoice = invRes.rows[0];
+      if (!['open', 'draft'].includes(invoice.status)) {
+        await client.query('ROLLBACK');
+        const err = new Error(
+          `Cannot recalculate invoice in "${invoice.status}" state. Issue a credit note or adjustment instead.`
+        );
+        err.statusCode = 409;
+        throw err;
+      }
+
+      const { lineItems, totalAmountCents } = await this._computePeriodLineItems(
+        invoice.tenant_id,
+        invoice.billing_period,
+        options
+      );
+
+      await client.query('DELETE FROM invoice_line_items WHERE invoice_id = $1', [invoiceId]);
+      for (const item of lineItems) {
+        await client.query(
+          `INSERT INTO invoice_line_items (invoice_id, description, quantity, amount_cents)
+           VALUES ($1, $2, $3, $4)`,
+          [invoiceId, item.description, item.quantity, item.amount_cents]
+        );
+      }
+
+      await client.query(
+        `UPDATE invoices
+         SET amount_cents = $1,
+             updated_at = CURRENT_TIMESTAMP
+         WHERE id = $2`,
+        [totalAmountCents, invoiceId]
+      );
+
+      await client.query('COMMIT');
+    } catch (err) {
+      await client.query('ROLLBACK').catch(() => {});
+      throw err;
+    } finally {
+      client.release();
+    }
+
+    const updated = await this.getInvoiceById(invoiceId, tenantId);
+    return {
+      status: 'recalculated',
+      message: 'Draft invoice recalculated with latest usage',
+      invoice: updated
+    };
+  }
+
+  /**
+   * Finalize an OPEN or DRAFT invoice, freezing its line items and amount.
+   * Optionally recalculates one last time before freezing and pushes to Stripe.
+   */
+  async finalizeInvoice(invoiceId, tenantId = null, options = {}) {
+    const client = await pool.connect();
+    let targetTenantId = tenantId;
+    let period;
+
+    try {
+      await client.query('BEGIN');
+
+      const lockQuery = tenantId
+        ? 'SELECT * FROM invoices WHERE id = $1 AND tenant_id = $2 FOR UPDATE'
+        : 'SELECT * FROM invoices WHERE id = $1 FOR UPDATE';
+      const lockParams = tenantId ? [invoiceId, tenantId] : [invoiceId];
+      const invRes = await client.query(lockQuery, lockParams);
+
+      if (invRes.rows.length === 0) {
+        await client.query('ROLLBACK');
+        const err = new Error('Invoice not found');
+        err.statusCode = 404;
+        throw err;
+      }
+
+      const invoice = invRes.rows[0];
+      targetTenantId = invoice.tenant_id;
+      period = invoice.billing_period;
+
+      if (invoice.status === 'finalized') {
+        await client.query('COMMIT');
+        const full = await this.getInvoiceById(invoiceId, targetTenantId);
+        return { status: 'existing', message: 'Invoice is already finalized', invoice: full };
+      }
+
+      if (['paid', 'void', 'pending'].includes(invoice.status)) {
+        await client.query('ROLLBACK');
+        const err = new Error(`Cannot finalize invoice in "${invoice.status}" state.`);
+        err.statusCode = 409;
+        throw err;
+      }
+
+      if (options.recalculateBeforeFinalize !== false) {
+        const { lineItems, totalAmountCents } = await this._computePeriodLineItems(
+          targetTenantId,
+          period,
+          options
+        );
+        await client.query('DELETE FROM invoice_line_items WHERE invoice_id = $1', [invoiceId]);
+        for (const item of lineItems) {
+          await client.query(
+            `INSERT INTO invoice_line_items (invoice_id, description, quantity, amount_cents)
+             VALUES ($1, $2, $3, $4)`,
+            [invoiceId, item.description, item.quantity, item.amount_cents]
+          );
+        }
+        await client.query(
+          `UPDATE invoices
+           SET amount_cents = $1,
+               status = 'finalized',
+               finalized_at = CURRENT_TIMESTAMP,
+               updated_at = CURRENT_TIMESTAMP
+           WHERE id = $2`,
+          [totalAmountCents, invoiceId]
+        );
+      } else {
+        await client.query(
+          `UPDATE invoices
+           SET status = 'finalized',
+               finalized_at = CURRENT_TIMESTAMP,
+               updated_at = CURRENT_TIMESTAMP
+           WHERE id = $1`,
+          [invoiceId]
+        );
+      }
+
+      await client.query('COMMIT');
+    } catch (err) {
+      await client.query('ROLLBACK').catch(() => {});
+      throw err;
+    } finally {
+      client.release();
+    }
+
+    if (options.createStripeInvoice) {
+      try {
+        await this.syncInvoiceToStripe(invoiceId);
+      } catch (stripeErr) {
+        console.warn('Stripe sync after finalization failed (local finalized invoice preserved):', stripeErr.message);
+      }
+    }
+
+    const finalized = await this.getInvoiceById(invoiceId, targetTenantId);
+    return {
+      status: 'finalized',
+      message: 'Invoice finalized and locked',
+      invoice: finalized
+    };
+  }
+
+  /**
+   * Create an immutable credit note or debit adjustment against a finalized/paid invoice.
+   * Rejects adjustments on open/draft invoices (those should be recalculated directly).
+   */
+  async createInvoiceAdjustment(invoiceId, tenantId, { adjustmentType, amountCents, reason, createdBy = 'system' }) {
+    if (!['credit_note', 'debit_adjustment'].includes(adjustmentType)) {
+      const err = new Error('Invalid adjustment_type. Must be "credit_note" or "debit_adjustment".');
+      err.statusCode = 400;
+      throw err;
+    }
+
+    if (!Number.isInteger(amountCents) || amountCents <= 0) {
+      const err = new Error('amount_cents must be a positive integer.');
+      err.statusCode = 400;
+      throw err;
+    }
+
+    if (!reason || typeof reason !== 'string' || reason.trim().length === 0) {
+      const err = new Error('A non-empty reason is required for invoice adjustments.');
+      err.statusCode = 400;
+      throw err;
+    }
+
+    const signedAmount = adjustmentType === 'credit_note' ? -Math.abs(amountCents) : Math.abs(amountCents);
+
+    const client = await pool.connect();
+    let adjustment;
+    try {
+      await client.query('BEGIN');
+
+      const lockQuery = tenantId
+        ? 'SELECT * FROM invoices WHERE id = $1 AND tenant_id = $2 FOR UPDATE'
+        : 'SELECT * FROM invoices WHERE id = $1 FOR UPDATE';
+      const lockParams = tenantId ? [invoiceId, tenantId] : [invoiceId];
+      const invRes = await client.query(lockQuery, lockParams);
+
+      if (invRes.rows.length === 0) {
+        await client.query('ROLLBACK');
+        const err = new Error('Invoice not found');
+        err.statusCode = 404;
+        throw err;
+      }
+
+      const invoice = invRes.rows[0];
+      if (['open', 'draft'].includes(invoice.status)) {
+        await client.query('ROLLBACK');
+        const err = new Error(
+          `Cannot issue ${adjustmentType} on a "${invoice.status}" invoice. Recalculate the draft invoice instead.`
+        );
+        err.statusCode = 400;
+        throw err;
+      }
+
+      const insertRes = await client.query(
+        `INSERT INTO invoice_adjustments (invoice_id, tenant_id, adjustment_type, amount_cents, reason, created_by)
+         VALUES ($1, $2, $3, $4, $5, $6)
+         RETURNING *`,
+        [invoiceId, invoice.tenant_id, adjustmentType, signedAmount, reason.trim(), createdBy]
+      );
+      adjustment = insertRes.rows[0];
+
+      await client.query('COMMIT');
+    } catch (err) {
+      await client.query('ROLLBACK').catch(() => {});
+      throw err;
+    } finally {
+      client.release();
+    }
+
+    const updatedInvoice = await this.getInvoiceById(invoiceId, tenantId);
+    return {
+      status: 'adjusted',
+      adjustment,
+      invoice: updatedInvoice
+    };
+  }
+
+  /**
    * Get all invoices for a tenant
    * @param {string} tenantId - Tenant UUID
    * @returns {Promise<Array>}
@@ -503,15 +759,23 @@ class InvoiceService {
         'SELECT * FROM invoice_line_items WHERE invoice_id = $1 ORDER BY id ASC',
         [inv.id]
       );
+      const adjustments = await pool.query(
+        'SELECT * FROM invoice_adjustments WHERE invoice_id = $1 ORDER BY created_at ASC',
+        [inv.id]
+      );
       inv.line_items = items.rows;
+      inv.adjustments = adjustments.rows;
+      const adjSum = adjustments.rows.reduce((sum, a) => sum + Number(a.amount_cents), 0);
+      inv.net_amount_cents = Number(inv.amount_cents) + adjSum;
       inv.amount_dollars = (inv.amount_cents / 100).toFixed(2);
+      inv.net_amount_dollars = (inv.net_amount_cents / 100).toFixed(2);
     }
 
     return invoices;
   }
 
   /**
-   * Get single invoice by ID with line items
+   * Get single invoice by ID with line items and adjustments
    * @param {string} invoiceId - Invoice UUID
    * @param {string} [tenantId] - Optional tenant scoping
    * @returns {Promise<Object>}
@@ -535,8 +799,16 @@ class InvoiceService {
       'SELECT * FROM invoice_line_items WHERE invoice_id = $1 ORDER BY id ASC',
       [invoice.id]
     );
+    const adjustments = await pool.query(
+      'SELECT * FROM invoice_adjustments WHERE invoice_id = $1 ORDER BY created_at ASC',
+      [invoice.id]
+    );
     invoice.line_items = items.rows;
+    invoice.adjustments = adjustments.rows;
+    const adjSum = adjustments.rows.reduce((sum, a) => sum + Number(a.amount_cents), 0);
+    invoice.net_amount_cents = Number(invoice.amount_cents) + adjSum;
     invoice.amount_dollars = (invoice.amount_cents / 100).toFixed(2);
+    invoice.net_amount_dollars = (invoice.net_amount_cents / 100).toFixed(2);
 
     return invoice;
   }
@@ -563,4 +835,6 @@ class InvoiceService {
   }
 }
 
-module.exports = new InvoiceService();
+const invoiceServiceInstance = new InvoiceService();
+invoiceServiceInstance.InvoiceService = InvoiceService;
+module.exports = invoiceServiceInstance;

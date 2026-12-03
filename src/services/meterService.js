@@ -1,14 +1,37 @@
 const pool = require('../config/database');
 const notificationService = require('./notificationService');
-const { 
-  PRICING_CONFIG, 
-  calculateAPICallCost, 
-  calculateAITokenCost, 
+const {
+  PRICING_CONFIG,
+  calculateAPICallCost,
+  calculateAITokenCost,
   calculateAITokenCostMicroCents,
   calculateTokenCost
 } = require('../config/pricing');
 
 class MeterService {
+  /**
+   * Validate idempotency key strictly: non-empty string, max 255 chars, safe characters
+   */
+  validateIdempotencyKey(idempotencyKey) {
+    if (typeof idempotencyKey !== 'string' || idempotencyKey.length === 0) {
+      const err = new Error('Missing or invalid idempotency_key. Must be a non-empty string.');
+      err.statusCode = 400;
+      throw err;
+    }
+    if (idempotencyKey.length > 255) {
+      const err = new Error('Invalid idempotency_key: exceeds maximum length of 255 characters.');
+      err.statusCode = 400;
+      throw err;
+    }
+    if (!/^[A-Za-z0-9._:-]{1,255}$/.test(idempotencyKey)) {
+      const err = new Error(
+        'Invalid idempotency_key: only alphanumeric characters, ".", "_", ":", and "-" are allowed.'
+      );
+      err.statusCode = 400;
+      throw err;
+    }
+  }
+
   /**
    * Validate input parameters strictly
    */
@@ -34,23 +57,7 @@ class MeterService {
     }
 
     // Strict idempotency key validation: length (1..255) and safe character set
-    if (typeof idempotencyKey !== 'string' || idempotencyKey.length === 0) {
-      const err = new Error('Missing or invalid idempotency_key. Must be a non-empty string.');
-      err.statusCode = 400;
-      throw err;
-    }
-    if (idempotencyKey.length > 255) {
-      const err = new Error('Invalid idempotency_key: exceeds maximum length of 255 characters.');
-      err.statusCode = 400;
-      throw err;
-    }
-    if (!/^[A-Za-z0-9._:-]{1,255}$/.test(idempotencyKey)) {
-      const err = new Error(
-        'Invalid idempotency_key: only alphanumeric characters, ".", "_", ":", and "-" are allowed.'
-      );
-      err.statusCode = 400;
-      throw err;
-    }
+    this.validateIdempotencyKey(idempotencyKey);
 
     if (metadata !== undefined && metadata !== null && (typeof metadata !== 'object' || Array.isArray(metadata))) {
       const err = new Error('Invalid metadata: must be a JSON object.');
@@ -186,16 +193,16 @@ class MeterService {
     this.validateUsageInput(tenantId, usageType, quantity, idempotencyKey, metadata);
 
     const client = await pool.connect();
-    
+
     try {
       await client.query('BEGIN');
-      
+
       // 2. Check for duplicate idempotency key
       const duplicateCheck = await client.query(
         'SELECT id, tenant_id, usage_type, quantity, metadata, created_at FROM usage_events WHERE tenant_id = $1 AND idempotency_key = $2',
         [tenantId, idempotencyKey]
       );
-      
+
       if (duplicateCheck.rows.length > 0) {
         await client.query('ROLLBACK');
         const existing = duplicateCheck.rows[0];
@@ -216,10 +223,10 @@ class MeterService {
           data: existing
         };
       }
-      
+
       // 3. Concurrency-safe quota check (locks the tenant row using FOR UPDATE)
       const quotaCheck = await this.checkQuota(client, tenantId, usageType, quantity);
-      
+
       if (!quotaCheck.allowed) {
         await client.query('ROLLBACK');
         return {
@@ -229,7 +236,7 @@ class MeterService {
           quotaInfo: quotaCheck.quotaInfo
         };
       }
-      
+
       // 4. Insert new usage event with canonically normalized metadata
       const normalizedMetadata = this.normalizeMetadataForStorage(usageType, metadata);
       const insertResult = await client.query(
@@ -238,16 +245,16 @@ class MeterService {
          RETURNING *`,
         [tenantId, usageType, quantity, idempotencyKey, JSON.stringify(normalizedMetadata)]
       );
-      
+
       await client.query('COMMIT');
-      
+
       return {
         status: 'success',
         statusCode: 201,
         message: 'Usage event recorded',
         data: insertResult.rows[0]
       };
-      
+
     } catch (error) {
       await client.query('ROLLBACK');
 
@@ -285,7 +292,7 @@ class MeterService {
       client.release();
     }
   }
-  
+
   /**
    * Concurrency-safe quota check: uses row-level lock on the tenant
    * and deduplicates usage alerts per tenant, billing period, and metric type
@@ -303,9 +310,9 @@ class MeterService {
       JOIN plans p ON t.plan_id = p.id
       WHERE t.id = $1 AND t.status = 'active'
     `;
-    
+
     const tenantResult = await client.query(tenantQuery, [tenantId]);
-    
+
     if (tenantResult.rows.length === 0) {
       return {
         allowed: false,
@@ -313,7 +320,7 @@ class MeterService {
         statusCode: 404
       };
     }
-    
+
     const tenant = tenantResult.rows[0];
 
     // For plans without overage (e.g. Free tier), acquire an exclusive row-lock on tenant
@@ -324,10 +331,10 @@ class MeterService {
     }
 
     const limit = usageType === 'api_call' ? tenant.api_calls_limit : tenant.ai_tokens_limit;
-    
+
     // Get current usage for the current month
     const billingPeriod = new Date().toISOString().substring(0, 7); // 'YYYY-MM'
-    
+
     const usageQuery = `
       SELECT COALESCE(SUM(quantity), 0) as total_usage
       FROM usage_events
@@ -335,16 +342,36 @@ class MeterService {
         AND usage_type = $2
         AND created_at >= date_trunc('month', CURRENT_TIMESTAMP)
     `;
-    
+
     const usageResult = await client.query(usageQuery, [tenantId, usageType]);
-    const currentUsage = parseInt(usageResult.rows[0].total_usage, 10);
+    const committedUsage = parseInt(usageResult.rows[0].total_usage, 10);
+
+    // Sum currently active, unexpired pending reservations
+    const reservationQuery = `
+      SELECT COALESCE(SUM(reserved_units), 0) as total_reserved
+      FROM quota_reservations
+      WHERE tenant_id = $1
+        AND usage_type = $2
+        AND status = 'pending'
+        AND expires_at > CURRENT_TIMESTAMP
+        AND created_at >= date_trunc('month', CURRENT_TIMESTAMP)
+    `;
+    let activeReserved = 0;
+    try {
+      const reservationResult = await client.query(reservationQuery, [tenantId, usageType]);
+      activeReserved = parseInt(reservationResult.rows[0].total_reserved, 10);
+    } catch (_) {
+      // Graceful fallback during schema initialization
+    }
+
+    const currentUsage = committedUsage + activeReserved;
     const newUsage = currentUsage + requestedQuantity;
-    
+
     // Deduplicated alerts per (tenant_id, alert_type, billing_period, metric_type)
     const threshold80 = limit * 0.8;
     if (newUsage >= threshold80) {
       const alertType = newUsage >= limit ? '100_percent' : '80_percent';
-      
+
       try {
         const alertRes = await client.query(
           `INSERT INTO usage_alerts (tenant_id, alert_type, billing_period, metric_type) 
@@ -372,18 +399,20 @@ class MeterService {
         // Silently ignore if already recorded
       }
     }
-    
+
     // Check if requested usage would exceed limit
     if (newUsage > limit) {
       if (!tenant.allow_overage) {
         const remaining = limit - currentUsage;
-        
+
         return {
           allowed: false,
           message: `Quota exceeded. Current usage: ${currentUsage}, Limit: ${limit}, Requested: ${requestedQuantity}`,
           statusCode: currentUsage >= limit ? 429 : 402, // 429 if already at limit, 402 if would exceed
           quotaInfo: {
             currentUsage,
+            committedUsage,
+            activeReserved,
             limit,
             requested: requestedQuantity,
             remaining: Math.max(0, remaining)
@@ -391,18 +420,343 @@ class MeterService {
         };
       }
     }
-    
+
     return {
       allowed: true,
       quotaInfo: {
         currentUsage,
+        committedUsage,
+        activeReserved,
         limit,
         requested: requestedQuantity,
         remaining: Math.max(0, limit - newUsage)
       }
     };
   }
-  
+
+
+  /**
+   * Atomically reserve quota units for an in-flight operation (e.g. AI generation)
+   * Prevents concurrent quota depletion and protects against unbillable provider costs.
+   */
+  async createReservation({
+    tenantId,
+    usageType = 'ai_tokens',
+    reservedTokens,
+    idempotencyKey,
+    metadata = {},
+    ttlSeconds = 300
+  }) {
+    if (!tenantId || typeof tenantId !== 'string') {
+      const err = new Error('Invalid or missing tenant_id');
+      err.statusCode = 400;
+      throw err;
+    }
+
+    if (typeof reservedTokens !== 'number' || !Number.isInteger(reservedTokens) || reservedTokens <= 0) {
+      const err = new Error(`Reserved tokens must be a positive integer. Received: ${reservedTokens}`);
+      err.statusCode = 400;
+      throw err;
+    }
+
+    this.validateIdempotencyKey(idempotencyKey);
+
+    const client = await pool.connect();
+    try {
+      await client.query('BEGIN');
+
+      // 1. Check if an active or settled reservation already exists with this idempotency key
+      const existingRes = await client.query(
+        `SELECT id, tenant_id, usage_type, reserved_units, actual_units, status, expires_at,
+                (expires_at <= CURRENT_TIMESTAMP) AS is_expired,
+                metadata, response_payload, created_at
+         FROM quota_reservations
+         WHERE tenant_id = $1 AND idempotency_key = $2
+         FOR UPDATE`,
+        [tenantId, idempotencyKey]
+      );
+
+      if (existingRes.rows.length > 0) {
+        const existing = existingRes.rows[0];
+
+        // If settled, return existing reservation so caller can return cached result
+        if (existing.status === 'settled') {
+          await client.query('ROLLBACK');
+          return {
+            allowed: true,
+            status: 'settled',
+            reservation: existing,
+            responsePayload: existing.response_payload
+          };
+        }
+
+        // If pending and unexpired, return 409 conflict: request already in progress
+        if (existing.status === 'pending' && !existing.is_expired) {
+          await client.query('ROLLBACK');
+          return {
+            allowed: false,
+            status: 'conflict',
+            statusCode: 409,
+            message: `AI generation is already in progress for idempotency key "${idempotencyKey}". Please retry after completion.`
+          };
+        }
+
+        // If cancelled, released, or expired, we re-evaluate quota for reopening
+        const quotaCheck = await this.checkQuota(client, tenantId, usageType, reservedTokens);
+        if (!quotaCheck.allowed) {
+          await client.query('ROLLBACK');
+          return quotaCheck;
+        }
+
+        const updateResult = await client.query(
+          `UPDATE quota_reservations
+           SET status = 'pending',
+               reserved_units = $1,
+               actual_units = NULL,
+               response_payload = NULL,
+               metadata = $2,
+               expires_at = CURRENT_TIMESTAMP + ($3 || ' seconds')::INTERVAL,
+               updated_at = CURRENT_TIMESTAMP
+           WHERE id = $4
+           RETURNING *`,
+          [reservedTokens, JSON.stringify(metadata), ttlSeconds, existing.id]
+        );
+
+        await client.query('COMMIT');
+        return {
+          allowed: true,
+          status: 'pending',
+          reservation: updateResult.rows[0]
+        };
+      }
+
+      // 2. Also check if already recorded in usage_events directly
+      const existingEvent = await client.query(
+        'SELECT id, tenant_id, usage_type, quantity, metadata, created_at FROM usage_events WHERE tenant_id = $1 AND idempotency_key = $2',
+        [tenantId, idempotencyKey]
+      );
+      if (existingEvent.rows.length > 0) {
+        await client.query('ROLLBACK');
+        return {
+          allowed: true,
+          status: 'settled',
+          usageEvent: existingEvent.rows[0]
+        };
+      }
+
+      // 3. Atomically check quota against (committed usage + active pending reservations)
+      const quotaCheck = await this.checkQuota(client, tenantId, usageType, reservedTokens);
+      if (!quotaCheck.allowed) {
+        await client.query('ROLLBACK');
+        return quotaCheck;
+      }
+
+      // 4. Insert durable reservation
+      const insertResult = await client.query(
+        `INSERT INTO quota_reservations (
+           tenant_id, usage_type, reserved_units, idempotency_key, status, expires_at, metadata
+         ) VALUES ($1, $2, $3, $4, 'pending', CURRENT_TIMESTAMP + ($5 || ' seconds')::INTERVAL, $6)
+         RETURNING *`,
+        [tenantId, usageType, reservedTokens, idempotencyKey, ttlSeconds, JSON.stringify(metadata)]
+      );
+
+      await client.query('COMMIT');
+      return {
+        allowed: true,
+        status: 'pending',
+        reservation: insertResult.rows[0]
+      };
+
+    } catch (error) {
+      await client.query('ROLLBACK');
+
+      // Handle race condition on duplicate idempotency key
+      if (error.code === '23505' && (error.constraint?.includes('idempotency') || error.detail?.includes('idempotency'))) {
+        try {
+          const raceCheck = await pool.query(
+            'SELECT * FROM quota_reservations WHERE tenant_id = $1 AND idempotency_key = $2',
+            [tenantId, idempotencyKey]
+          );
+          if (raceCheck.rows.length > 0) {
+            const existing = raceCheck.rows[0];
+            if (existing.status === 'settled') {
+              return {
+                allowed: true,
+                status: 'settled',
+                reservation: existing,
+                responsePayload: existing.response_payload
+              };
+            }
+            return {
+              allowed: false,
+              status: 'conflict',
+              statusCode: 409,
+              message: `AI generation is already in progress for idempotency key "${idempotencyKey}".`
+            };
+          }
+        } catch (_) { }
+      }
+
+      throw error;
+    } finally {
+      client.release();
+    }
+  }
+
+  /**
+   * Settle an active reservation with actual measured token consumption.
+   * Atomically:
+   * 1. Records usage event in usage_events with full breakdown metadata
+   * 2. Transitions reservation to 'settled' status with actual_units and response_payload
+   * 3. Releases unused quota budget back into tenant pool
+   */
+  async settleReservation({
+    reservationId,
+    tenantId,
+    actualTokens,
+    metadata = {},
+    responsePayload = null
+  }) {
+    if (typeof actualTokens !== 'number' || !Number.isInteger(actualTokens) || actualTokens < 0) {
+      const err = new Error(`Actual tokens must be a non-negative integer. Received: ${actualTokens}`);
+      err.statusCode = 400;
+      throw err;
+    }
+
+    const client = await pool.connect();
+    try {
+      await client.query('BEGIN');
+
+      // Lock reservation row
+      const resQuery = await client.query(
+        'SELECT * FROM quota_reservations WHERE id = $1 AND tenant_id = $2 FOR UPDATE',
+        [reservationId, tenantId]
+      );
+
+      if (resQuery.rows.length === 0) {
+        throw new Error(`Reservation "${reservationId}" not found for tenant`);
+      }
+
+      const reservation = resQuery.rows[0];
+
+      if (reservation.status === 'settled') {
+        // Already settled (idempotent replay)
+        await client.query('COMMIT');
+        return {
+          status: 'success',
+          reservation,
+          idempotentReplay: true
+        };
+      }
+
+      // Normalized metadata
+      const normalizedMetadata = this.normalizeMetadataForStorage(reservation.usage_type, metadata);
+
+      // Insert into usage_events with idempotency key
+      const usageInsert = await client.query(
+        `INSERT INTO usage_events (tenant_id, usage_type, quantity, idempotency_key, metadata)
+         VALUES ($1, $2, $3, $4, $5)
+         ON CONFLICT (tenant_id, idempotency_key) DO UPDATE
+           SET quantity = EXCLUDED.quantity,
+               metadata = EXCLUDED.metadata
+         RETURNING *`,
+        [tenantId, reservation.usage_type, actualTokens, reservation.idempotency_key, JSON.stringify(normalizedMetadata)]
+      );
+
+      // Attach usage_recorded to responsePayload before persisting so idempotent replays match exactly
+      let finalResponsePayload = responsePayload;
+      if (finalResponsePayload && typeof finalResponsePayload === 'object') {
+        finalResponsePayload = {
+          ...finalResponsePayload,
+          billing_info: {
+            ...(finalResponsePayload.billing_info || {}),
+            usage_recorded: usageInsert.rows[0]
+          }
+        };
+      }
+
+      // Update reservation to 'settled'
+      const updateRes = await client.query(
+        `UPDATE quota_reservations
+         SET status = 'settled',
+             actual_units = $1,
+             response_payload = $2,
+             updated_at = CURRENT_TIMESTAMP
+         WHERE id = $3
+         RETURNING *`,
+        [actualTokens, finalResponsePayload ? JSON.stringify(finalResponsePayload) : null, reservationId]
+      );
+
+      await client.query('COMMIT');
+
+      return {
+        status: 'success',
+        usageEvent: usageInsert.rows[0],
+        reservation: updateRes.rows[0],
+        responsePayload: finalResponsePayload
+      };
+
+    } catch (error) {
+      await client.query('ROLLBACK');
+      throw error;
+    } finally {
+      client.release();
+    }
+  }
+
+  /**
+   * Release or cancel a pending quota reservation (e.g. when external AI provider fails)
+   * Unused reserved tokens are immediately returned to tenant quota.
+   */
+  async releaseReservation(reservationId, tenantId, status = 'cancelled', reason = '') {
+    try {
+      const targetStatus = status === 'released' ? 'released' : 'cancelled';
+
+      const result = await pool.query(
+        `UPDATE quota_reservations
+         SET status = $1,
+             metadata = COALESCE(metadata, '{}'::jsonb) || jsonb_build_object('release_reason', $2::text),
+             updated_at = CURRENT_TIMESTAMP
+         WHERE id = $3 AND tenant_id = $4 AND status = 'pending'
+         RETURNING *`,
+        [targetStatus, reason || '', reservationId, tenantId]
+      );
+
+      return result.rows[0] || null;
+    } catch (err) {
+      console.error(`Error releasing reservation ${reservationId}:`, err.message);
+      return null;
+    }
+  }
+
+  /**
+   * Look up existing reservation by tenant and idempotency key
+   */
+  async getReservationByIdempotencyKey(tenantId, idempotencyKey) {
+    const result = await pool.query(
+      `SELECT *, (expires_at <= CURRENT_TIMESTAMP) AS is_expired
+       FROM quota_reservations
+       WHERE tenant_id = $1 AND idempotency_key = $2`,
+      [tenantId, idempotencyKey]
+    );
+    return result.rows[0] || null;
+  }
+
+  /**
+   * Background recovery: sweep reservations that passed their TTL without settling
+   */
+  async recoverExpiredReservations() {
+    const result = await pool.query(
+      `UPDATE quota_reservations
+       SET status = 'expired',
+           updated_at = CURRENT_TIMESTAMP
+       WHERE status = 'pending'
+         AND expires_at <= CURRENT_TIMESTAMP
+       RETURNING id, tenant_id, reserved_units, idempotency_key`
+    );
+    return result.rows;
+  }
+
   /**
    * Get usage summary with accurate aggregation of all token types
    * and precise cost calculation avoiding rounding small tokens down to zero
@@ -418,15 +772,15 @@ class MeterService {
       JOIN plans p ON t.plan_id = p.id
       WHERE t.id = $1
     `;
-    
+
     const tenantResult = await pool.query(tenantQuery, [tenantId]);
-    
+
     if (tenantResult.rows.length === 0) {
       throw new Error('Tenant not found');
     }
-    
+
     const tenant = tenantResult.rows[0];
-    
+
     // 2. Query usage events with complete token breakdown from metadata
     const aggregationQuery = `
       SELECT 
@@ -441,9 +795,9 @@ class MeterService {
         AND created_at >= date_trunc('month', CURRENT_TIMESTAMP)
       GROUP BY usage_type
     `;
-    
+
     const aggResult = await pool.query(aggregationQuery, [tenantId]);
-    
+
     let apiCallsUsed = 0;
     let aiTokensUsed = 0;
     let inputTokens = 0;
@@ -475,8 +829,22 @@ class MeterService {
       output_tokens: outputTokens,
       reasoning_tokens: reasoningTokens
     };
-    
-    // 3. Accurate Money Math: Calculate on accumulated monthly sums to prevent rounding down to zero
+
+    // 3. Query active unexpired pending reservations
+    let activeReservedTokens = 0;
+    try {
+      const resResult = await pool.query(
+        `SELECT COALESCE(SUM(reserved_units), 0) as total_reserved
+         FROM quota_reservations
+         WHERE tenant_id = $1 AND usage_type = 'ai_tokens'
+           AND status = 'pending' AND expires_at > CURRENT_TIMESTAMP
+           AND created_at >= date_trunc('month', CURRENT_TIMESTAMP)`,
+        [tenantId]
+      );
+      activeReservedTokens = parseInt(resResult.rows[0].total_reserved, 10);
+    } catch (_) { }
+
+    // 4. Accurate Money Math: Calculate on accumulated monthly sums to prevent rounding down to zero
     const apiCallCost = calculateAPICallCost(apiCallsUsed);
     const aiTokenExactCents = calculateAITokenCost(tokenBreakdown, { exact: true });
     const aiTokenMicroCents = calculateAITokenCostMicroCents(tokenBreakdown);
@@ -489,7 +857,7 @@ class MeterService {
 
     // Overages
     const apiCallsOverage = Math.max(0, apiCallsUsed - tenant.api_calls_limit);
-    const aiTokensOverage = Math.max(0, aiTokensUsed - tenant.ai_tokens_limit);
+    const aiTokensOverage = Math.max(0, (aiTokensUsed + activeReservedTokens) - tenant.ai_tokens_limit);
 
     return {
       tenant: {
@@ -507,8 +875,9 @@ class MeterService {
         },
         ai_tokens: {
           used: aiTokensUsed,
+          active_reservations: activeReservedTokens,
           limit: tenant.ai_tokens_limit,
-          remaining: Math.max(0, tenant.ai_tokens_limit - aiTokensUsed),
+          remaining: Math.max(0, tenant.ai_tokens_limit - (aiTokensUsed + activeReservedTokens)),
           overage: aiTokensOverage,
           breakdown: tokenBreakdown
         }

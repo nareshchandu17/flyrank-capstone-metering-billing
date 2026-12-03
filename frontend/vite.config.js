@@ -9,6 +9,12 @@ export default defineConfig({
     host: true,
     open: true,
     strictPort: false,
+    proxy: {
+      '/api': {
+        target: 'http://localhost:3000',
+        changeOrigin: true,
+      },
+    },
   },
   build: {
     outDir: 'dist',

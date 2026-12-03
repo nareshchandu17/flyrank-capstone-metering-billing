@@ -34,8 +34,9 @@ createRoot(document.getElementById('root')).render(
           redirect_uri: window.location.origin,
           audience: audience
         }}
-        cacheLocation="memory"
+        cacheLocation="localstorage"
         useRefreshTokens={true}
+        useRefreshTokensFallback={true}
         onRedirectCallback={onRedirectCallback}
       >
         <App />

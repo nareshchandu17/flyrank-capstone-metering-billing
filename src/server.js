@@ -22,10 +22,13 @@ if (process.env.NODE_ENV === 'production') {
 
 const app = require('./app');
 const pool = require('./config/database');
+const rateLimiter = require('./middleware/rateLimiter');
 const invoiceJob = require('./jobs/invoiceJob');
 const reconcileJob = require('./jobs/reconcileJob');
 const stripeService = require('./services/stripeService');
 const pricingService = require('./services/pricingService');
+const meterService = require('./services/meterService');
+const { runPricingMigration } = require('./migrations/pricingMigration');
 
 const PORT = process.env.PORT || 3000;
 
@@ -39,6 +42,7 @@ async function initializeDatabase() {
     await client.query(`
       CREATE EXTENSION IF NOT EXISTS "uuid-ossp";
 
+      ALTER TABLE tenants ADD COLUMN IF NOT EXISTS currency VARCHAR(10) NOT NULL DEFAULT 'usd';
       ALTER TABLE plans ADD COLUMN IF NOT EXISTS allow_overage BOOLEAN DEFAULT false;
       ALTER TABLE plans ADD COLUMN IF NOT EXISTS base_price_cents INTEGER DEFAULT 0;
       ALTER TABLE plans ADD COLUMN IF NOT EXISTS stripe_price_id VARCHAR(255);
@@ -49,58 +53,29 @@ async function initializeDatabase() {
       ALTER TABLE invoices ADD COLUMN IF NOT EXISTS stripe_payment_intent_id VARCHAR(255);
       ALTER TABLE invoices ADD COLUMN IF NOT EXISTS hosted_invoice_url TEXT;
       ALTER TABLE invoices ADD COLUMN IF NOT EXISTS invoice_pdf TEXT;
+      ALTER TABLE invoices ADD COLUMN IF NOT EXISTS finalized_at TIMESTAMP;
       ALTER TABLE invoices ADD COLUMN IF NOT EXISTS paid_at TIMESTAMP;
       ALTER TABLE subscriptions ADD COLUMN IF NOT EXISTS last_event_created BIGINT DEFAULT 0;
+    `);
 
-      CREATE TABLE IF NOT EXISTS pricing_rules (
-          id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
-          category VARCHAR(50) NOT NULL,
-          rule_key VARCHAR(50) NOT NULL,
-          tier_name VARCHAR(100),
-          name VARCHAR(100) NOT NULL,
-          rate_cents NUMERIC(14, 6) NOT NULL,
-          billing_unit VARCHAR(50) NOT NULL,
-          unit_multiplier NUMERIC(14, 2) NOT NULL DEFAULT 1.0,
-          tier_min_units BIGINT DEFAULT 0,
-          tier_max_units BIGINT DEFAULT NULL,
-          currency VARCHAR(10) NOT NULL DEFAULT 'usd',
-          is_active BOOLEAN NOT NULL DEFAULT true,
-          metadata JSONB DEFAULT '{}'::jsonb,
-          created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP,
-          updated_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP,
-          CONSTRAINT uq_pricing_rules_category_key UNIQUE (category, rule_key)
-      );
-      ALTER TABLE pricing_rules ADD COLUMN IF NOT EXISTS tier_name VARCHAR(100);
-      ALTER TABLE pricing_rules ADD COLUMN IF NOT EXISTS unit_multiplier NUMERIC(14, 2) NOT NULL DEFAULT 1.0;
-      CREATE INDEX IF NOT EXISTS idx_pricing_rules_active ON pricing_rules(category, is_active);
+    // Execute versioned transactional migration for pricing rules schema & multiplier safety
+    await runPricingMigration(client);
 
-      -- Seed default pricing rules only when the table is completely empty
-      INSERT INTO pricing_rules (category, rule_key, tier_name, name, rate_cents, billing_unit, unit_multiplier, currency, tier_min_units, tier_max_units, is_active)
-      SELECT v.category, v.rule_key, v.tier_name, v.name, v.rate_cents, v.billing_unit, v.unit_multiplier, v.currency, v.tier_min_units, v.tier_max_units, v.is_active
-      FROM (VALUES
-        ('api_call', 'tier_1', 'API Calls Tier 1', 'API Calls (0 - 10,000)', 500.000000, 'per_1k_units', 1000, 'USD', 0, 10000, true),
-        ('api_call', 'tier_2', 'API Calls Tier 2', 'API Calls (10,001 - 100,000)', 300.000000, 'per_1k_units', 1000, 'USD', 10000, 100000, true),
-        ('api_call', 'tier_3', 'API Calls Tier 3', 'API Calls (> 100,000)', 150.000000, 'per_1k_units', 1000, 'USD', 100000, NULL, true),
-        ('ai_token', 'input', 'AI Input Tokens', 'AI Input Tokens', 15.000000, 'per_1m_tokens', 1000000, 'USD', 0, NULL, true),
-        ('ai_token', 'cached_input', 'AI Cached Input Tokens', 'AI Cached Input Tokens', 7.500000, 'per_1m_tokens', 1000000, 'USD', 0, NULL, true),
-        ('ai_token', 'output', 'AI Output Tokens', 'AI Output Tokens', 60.000000, 'per_1m_tokens', 1000000, 'USD', 0, NULL, true),
-        ('ai_token', 'reasoning', 'AI Reasoning Tokens', 'AI Reasoning Tokens', 60.000000, 'per_1m_tokens', 1000000, 'USD', 0, NULL, true)
-      ) AS v(category, rule_key, tier_name, name, rate_cents, billing_unit, unit_multiplier, currency, tier_min_units, tier_max_units, is_active)
-      WHERE NOT EXISTS (SELECT 1 FROM pricing_rules LIMIT 1)
-      ON CONFLICT (category, rule_key) DO NOTHING;
-
+    await client.query(`
       CREATE TABLE IF NOT EXISTS webhook_events (
           id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
           stripe_event_id VARCHAR(255) UNIQUE NOT NULL,
           event_type VARCHAR(100) NOT NULL,
           status VARCHAR(50) DEFAULT 'received',
           attempts INTEGER DEFAULT 1,
+          lease_token VARCHAR(255),
           error_message TEXT,
           processed_at TIMESTAMP,
           created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
           updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
       );
       ALTER TABLE webhook_events ADD COLUMN IF NOT EXISTS attempts INTEGER DEFAULT 1;
+      ALTER TABLE webhook_events ADD COLUMN IF NOT EXISTS lease_token VARCHAR(255);
       ALTER TABLE webhook_events ADD COLUMN IF NOT EXISTS error_message TEXT;
       ALTER TABLE webhook_events ADD COLUMN IF NOT EXISTS created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP;
       ALTER TABLE webhook_events ADD COLUMN IF NOT EXISTS updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP;
@@ -170,6 +145,54 @@ async function initializeDatabase() {
       CREATE INDEX IF NOT EXISTS idx_audit_logs_tenant ON audit_logs(tenant_id);
       CREATE INDEX IF NOT EXISTS idx_usage_events_tenant_created_type ON usage_events(tenant_id, created_at, usage_type);
 
+      -- Quota reservations table for multi-step AI inference quota management
+      CREATE TABLE IF NOT EXISTS quota_reservations (
+          id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+          tenant_id UUID NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+          idempotency_key VARCHAR(255) NOT NULL,
+          usage_type VARCHAR(50) NOT NULL DEFAULT 'ai_tokens',
+          reserved_units INTEGER NOT NULL CHECK (reserved_units > 0),
+          actual_units INTEGER DEFAULT NULL,
+          status VARCHAR(50) NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'settled', 'released', 'cancelled', 'expired')),
+          expires_at TIMESTAMP NOT NULL,
+          metadata JSONB DEFAULT '{}'::jsonb,
+          response_payload JSONB DEFAULT NULL,
+          created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+          updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+          UNIQUE(tenant_id, idempotency_key)
+      );
+      CREATE INDEX IF NOT EXISTS idx_quota_reservations_tenant_status ON quota_reservations(tenant_id, status, expires_at);
+      CREATE INDEX IF NOT EXISTS idx_quota_reservations_idempotency ON quota_reservations(tenant_id, idempotency_key);
+
+      CREATE UNIQUE INDEX IF NOT EXISTS idx_subscriptions_one_active_per_tenant
+          ON subscriptions(tenant_id)
+          WHERE status IN ('active', 'trialing', 'past_due');
+
+      CREATE TABLE IF NOT EXISTS checkout_sessions (
+          id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+          tenant_id UUID NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+          plan_name VARCHAR(100) NOT NULL,
+          stripe_session_id VARCHAR(255) UNIQUE NOT NULL,
+          checkout_url TEXT,
+          status VARCHAR(50) NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'completed', 'expired', 'cancelled')),
+          expires_at TIMESTAMP NOT NULL,
+          created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+          updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+      );
+      CREATE INDEX IF NOT EXISTS idx_checkout_sessions_tenant_status ON checkout_sessions(tenant_id, status, expires_at);
+
+      CREATE TABLE IF NOT EXISTS invoice_adjustments (
+          id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+          invoice_id UUID NOT NULL REFERENCES invoices(id) ON DELETE CASCADE,
+          tenant_id UUID NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+          adjustment_type VARCHAR(50) NOT NULL CHECK (adjustment_type IN ('credit_note', 'debit_adjustment')),
+          amount_cents INTEGER NOT NULL,
+          reason TEXT NOT NULL,
+          created_by VARCHAR(255) DEFAULT 'system',
+          created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+      );
+      CREATE INDEX IF NOT EXISTS idx_invoice_adjustments_invoice ON invoice_adjustments(invoice_id);
+
       DO $$ 
       BEGIN
           IF EXISTS (
@@ -201,16 +224,32 @@ let server;
 
 // Start server
 async function startServer() {
+  if (process.env.NODE_ENV === 'production') {
+    await rateLimiter.waitForRateLimiterReady(15000);
+
+    console.log('[Startup] Redis readiness verified.');
+  }
+
   await initializeDatabase();
 
   // Load database-driven dynamic pricing rules and plan configurations
   try {
-    await pricingService.loadPricingRules(pool);
+    const rules = await pricingService.loadPricingRules(pool);
     await pricingService.loadPlans(pool);
-    console.log('✅ Pricing & Plans: Database rules loaded successfully');
+    
+    // Run startup diagnostic on database pricing rules without silently mutating administrator configuration
+    const diagnostic = pricingService.diagnosePricingRules(rules);
+    if (!diagnostic.isValid) {
+      console.warn('\n' + diagnostic.report + '\n');
+      if (process.env.NODE_ENV === 'production') {
+        throw new Error(`Incomplete pricing rules configuration in production: ${diagnostic.errors.join('; ')}`);
+      }
+    } else {
+      console.log('✅ Pricing & Plans: Database rules loaded and verified (all 4 AI categories & contiguous API tiers active)');
+    }
   } catch (err) {
     console.error('❌ Pricing Configuration Error: Failed to load database pricing rules:', err.message);
-    // In production, exit if dynamic rules cannot be loaded
+    // In production, exit if dynamic rules cannot be loaded or validated
     if (process.env.NODE_ENV === 'production') {
       process.exit(1);
     }
@@ -251,6 +290,21 @@ async function startServer() {
       invoiceJob.start();
       reconcileJob.start();
 
+      // Sweep expired quota reservations every 60 seconds
+      reservationSweepTimer = setInterval(async () => {
+        try {
+          const expired = await meterService.recoverExpiredReservations();
+          if (expired.length > 0) {
+            console.log(`[ReservationRecovery] Expired ${expired.length} stale quota reservation(s).`);
+          }
+        } catch (err) {
+          console.error('[ReservationRecovery] Sweep failed:', err.message);
+        }
+      }, 60000);
+      if (reservationSweepTimer.unref) {
+        reservationSweepTimer.unref();
+      }
+
       console.log('='.repeat(60));
       console.log('💡 Available commands:');
       console.log('   npm run dev:frontend - Start only the frontend UI');
@@ -260,6 +314,7 @@ async function startServer() {
   }
 
   // Graceful shutdown handler for containerized and production environments
+  let reservationSweepTimer = null;
   let isShuttingDown = false;
   function gracefulShutdown(signal) {
     if (isShuttingDown) return;
@@ -268,6 +323,10 @@ async function startServer() {
 
     // Stop recurring background jobs
     try {
+      if (reservationSweepTimer) {
+        clearInterval(reservationSweepTimer);
+        reservationSweepTimer = null;
+      }
       invoiceJob.stop();
       reconcileJob.stop();
       console.log('Stopped background cron jobs.');
@@ -279,11 +338,18 @@ async function startServer() {
       server.close(async () => {
         console.log('HTTP connection listener closed. Draining database connection pool...');
         try {
+          await rateLimiter.closeRateLimiter();
+          console.log('Redis connection closed.');
+        } catch (redisErr) {
+          console.error('Redis shutdown error:', redisErr.message);
+        }
+
+        try {
           await pool.end();
-          console.log('Database connections cleanly terminated. Server shutdown complete.');
+          console.log('Database pool closed.');
           process.exit(0);
         } catch (poolErr) {
-          console.error('Error closing database pool:', poolErr.message);
+          console.error('Database shutdown error:', poolErr.message);
           process.exit(1);
         }
       });
