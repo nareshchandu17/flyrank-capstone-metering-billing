@@ -465,9 +465,9 @@ class MeterService {
     try {
       await client.query('BEGIN');
 
-      // Acquire parent tenant row lock first in canonical order to prevent deadlocks (40P01)
-      // when concurrent reservations or usage alerts reference tenants(id).
-      await client.query('SELECT 1 FROM tenants WHERE id = $1 FOR UPDATE', [tenantId]);
+      // Serialize all quota reservation transactions for the same tenant using a transaction-scoped
+      // advisory lock so concurrent requests cannot deadlock on tuple/FK locks (40P01).
+      await client.query('SELECT pg_advisory_xact_lock(hashtext($1))', [tenantId]);
 
       // 1. Check if an active or settled reservation already exists with this idempotency key
       const existingRes = await client.query(
