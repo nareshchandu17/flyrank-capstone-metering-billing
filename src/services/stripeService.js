@@ -922,6 +922,16 @@ class StripeService {
           result = await this.handleCheckoutSessionCompleted(event.data.object, event.id, eventCreated);
           break;
 
+        case 'checkout.session.async_payment_succeeded':
+          result = await this.handleCheckoutSessionCompleted(event.data.object, event.id, eventCreated, {
+            fromAsyncPaymentSucceeded: true
+          });
+          break;
+
+        case 'checkout.session.async_payment_failed':
+          result = await this.handleCheckoutAsyncPaymentFailed(event.data.object, eventCreated);
+          break;
+
         case 'checkout.session.expired':
           result = await this.handleCheckoutSessionExpired(event.data.object);
           break;
@@ -1052,13 +1062,78 @@ class StripeService {
   }
 
   /**
-   * Handle checkout.session.completed event
+   * Handle checkout.session.async_payment_failed event (delayed payment methods such as ACH/SEPA)
+   * Ensures tenant plan is never provisioned and any incomplete subscription is marked failed/expired.
+   * @param {Object} session - Stripe session object
+   * @param {number} [eventCreated=0] - Stripe event.created Unix timestamp
+   * @returns {Promise<Object>}
+   */
+  async handleCheckoutAsyncPaymentFailed(session, eventCreated = 0) {
+    if (!session || !session.id) {
+      return { status: 'ignored', message: 'checkout.session.async_payment_failed missing session id' };
+    }
+
+    const client = await pool.connect();
+    try {
+      await client.query('BEGIN');
+
+      await client.query(
+        `UPDATE checkout_sessions
+         SET status = 'cancelled',
+             updated_at = CURRENT_TIMESTAMP
+         WHERE stripe_session_id = $1 AND status IN ('pending', 'completed')`,
+        [session.id]
+      );
+
+      if (session.subscription) {
+        const existingSub = await client.query(
+          'SELECT id, status, last_event_created FROM subscriptions WHERE stripe_subscription_id = $1 FOR UPDATE',
+          [session.subscription]
+        );
+        if (existingSub.rows.length > 0) {
+          const existing = existingSub.rows[0];
+          const lastEventCreated = Number(existing.last_event_created || 0);
+          if (eventCreated > 0 && lastEventCreated > eventCreated) {
+            await client.query('ROLLBACK');
+            return {
+              status: 'ignored',
+              message: `Stale async_payment_failed ignored (event=${eventCreated} < recorded=${lastEventCreated})`
+            };
+          }
+
+          await client.query(
+            `UPDATE subscriptions
+             SET status = 'incomplete_expired',
+                 last_event_created = GREATEST(COALESCE(last_event_created, 0), $1),
+                 updated_at = CURRENT_TIMESTAMP
+             WHERE id = $2`,
+            [eventCreated || 0, existing.id]
+          );
+        }
+      }
+
+      await client.query('COMMIT');
+      return {
+        status: 'processed',
+        message: `Async checkout payment failed for session ${session.id}; provisioning withheld`
+      };
+    } catch (error) {
+      await client.query('ROLLBACK');
+      throw error;
+    } finally {
+      client.release();
+    }
+  }
+
+  /**
+   * Handle checkout.session.completed and checkout.session.async_payment_succeeded events
    * @param {Object} session - Stripe session object
    * @param {string} [eventId] - Optional Stripe event ID
    * @param {number} [eventCreated=0] - Stripe event.created Unix timestamp for out-of-order protection
+   * @param {Object} [options] - { fromAsyncPaymentSucceeded?: boolean }
    * @returns {Object} - Processing result
    */
-  async handleCheckoutSessionCompleted(session, eventId = null, eventCreated = 0) {
+  async handleCheckoutSessionCompleted(session, eventId = null, eventCreated = 0, options = {}) {
     const client = await pool.connect();
     const stripe = this.getStripeClient();
 
@@ -1073,6 +1148,43 @@ class StripeService {
         return {
           status: 'error',
           message: 'checkout.session.completed missing tenant_id metadata'
+        };
+      }
+
+      // Stripe delayed payment methods (e.g. ACH/SEPA) fire checkout.session.completed with payment_status === 'unpaid'.
+      // Withhold plan provisioning until checkout.session.async_payment_succeeded arrives.
+      const isDelayedUnpaid =
+        !options.fromAsyncPaymentSucceeded && session.payment_status === 'unpaid';
+
+      if (isDelayedUnpaid) {
+        if (session.id) {
+          await client.query(
+            `UPDATE checkout_sessions
+             SET updated_at = CURRENT_TIMESTAMP
+             WHERE stripe_session_id = $1 AND status = 'pending'`,
+            [session.id]
+          );
+        }
+
+        if (session.subscription) {
+          const planRes = await client.query('SELECT id FROM plans WHERE name = $1', [planName]);
+          const pendingPlanId = planRes.rows[0]?.id || null;
+          await client.query(
+            `INSERT INTO subscriptions
+             (tenant_id, stripe_subscription_id, status, plan_id, last_event_created)
+             VALUES ($1, $2, 'incomplete', $3, $4)
+             ON CONFLICT (tenant_id, stripe_subscription_id) DO UPDATE
+             SET status = CASE WHEN subscriptions.status = 'active' THEN subscriptions.status ELSE 'incomplete' END,
+                 last_event_created = GREATEST(COALESCE(subscriptions.last_event_created, 0), EXCLUDED.last_event_created),
+                 updated_at = CURRENT_TIMESTAMP`,
+            [tenantId, session.subscription, pendingPlanId, eventCreated || 0]
+          );
+        }
+
+        await client.query('COMMIT');
+        return {
+          status: 'pending_payment',
+          message: 'Checkout session completed with unpaid status; awaiting async payment confirmation'
         };
       }
 

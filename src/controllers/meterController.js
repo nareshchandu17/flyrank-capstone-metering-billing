@@ -319,6 +319,9 @@ class MeterController {
         ...responsePayload,
         billing_info: {
           ...responsePayload.billing_info,
+          reserved_tokens: settleResult.reservation?.reserved_units ?? responsePayload.billing_info.reserved_tokens,
+          settlement_policy: settleResult.settlementPolicy || 'within_reservation',
+          ...(settleResult.overrunTokens > 0 ? { overrun_tokens: settleResult.overrunTokens } : {}),
           usage_recorded: settleResult.usageEvent
         }
       };
@@ -326,8 +329,9 @@ class MeterController {
       return res.status(200).json(finalPayload);
 
           } catch (error) {
-            // If error occurred and reservation is still pending, release it
-            if (reservation && reservation.id) {
+            // If error occurred while reservation is still pending (and not already settled/expired/conflicted), release it
+            const skipReleaseCodes = new Set(['RESERVATION_EXPIRED', 'RESERVATION_NOT_PENDING', 'IDEMPOTENCY_CONFLICT']);
+            if (reservation && reservation.id && !skipReleaseCodes.has(error.code)) {
               try {
                 await meterService.releaseReservation(reservation.id, req.tenantId, 'cancelled', error.message);
               } catch (relErr) {

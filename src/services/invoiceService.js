@@ -122,56 +122,32 @@ class InvoiceService {
     const outputExact = calculateTokenCost('output', outputTokens, { exact: true });
     const reasoningExact = calculateTokenCost('reasoning', reasoningTokens, { exact: true });
 
-    const totalAiCostExact = inputExact + cachedExact + outputExact + reasoningExact;
-    const totalAiCents = totalAiCostExact > 0 && totalAiCostExact < 1 ? 1 : Math.round(totalAiCostExact);
+    const aiTokenCategories = [
+      { key: 'input', tokens: inputTokens, exactCents: inputExact, label: 'AI Input Tokens' },
+      { key: 'cached_input', tokens: cachedInputTokens, exactCents: cachedExact, label: 'AI Cached Input Tokens' },
+      { key: 'output', tokens: outputTokens, exactCents: outputExact, label: 'AI Output Tokens' },
+      { key: 'reasoning', tokens: reasoningTokens, exactCents: reasoningExact, label: 'AI Reasoning Tokens' }
+    ].filter((cat) => cat.tokens > 0);
 
-    if (totalAiCostExact > 0) {
-      const inputCents = Math.round(inputExact);
-      const cachedCents = Math.round(cachedExact);
-      const outputCents = Math.round(outputExact);
-      const reasoningCents = Math.round(reasoningExact);
+    if (aiTokenCategories.length > 0) {
+      const { roundedTotal: totalAiCents, allocatedAmounts } = this.allocateRoundedCents(
+        aiTokenCategories.map((c) => c.exactCents)
+      );
 
-      let allocated = 0;
-
-      if (inputTokens > 0) {
-        const amt = inputCents > 0 ? inputCents : (totalAiCents > 0 && allocated === 0 ? 1 : 0);
-        allocated += amt;
-        const inputRateLabel = pricingService.formatRuleRateLabel(pricingService.findTokenRule('input'));
+      aiTokenCategories.forEach((cat, idx) => {
+        const rateLabel = pricingService.formatRuleRateLabel(pricingService.findTokenRule(cat.key));
         lineItems.push({
-          description: `AI Input Tokens (${inputTokens.toLocaleString()} tokens @ ${inputRateLabel})`,
-          quantity: inputTokens,
-          amount_cents: amt
+          description: `${cat.label} (${cat.tokens.toLocaleString()} tokens @ ${rateLabel})`,
+          quantity: cat.tokens,
+          amount_cents: allocatedAmounts[idx]
         });
-      }
+      });
 
-      if (cachedInputTokens > 0) {
-        const cachedRateLabel = pricingService.formatRuleRateLabel(pricingService.findTokenRule('cached_input'));
-        lineItems.push({
-          description: `AI Cached Input Tokens (${cachedInputTokens.toLocaleString()} tokens @ ${cachedRateLabel})`,
-          quantity: cachedInputTokens,
-          amount_cents: cachedCents
-        });
-        allocated += cachedCents;
-      }
-
-      if (outputTokens > 0) {
-        const outputRateLabel = pricingService.formatRuleRateLabel(pricingService.findTokenRule('output'));
-        lineItems.push({
-          description: `AI Output Tokens (${outputTokens.toLocaleString()} tokens @ ${outputRateLabel})`,
-          quantity: outputTokens,
-          amount_cents: outputCents
-        });
-        allocated += outputCents;
-      }
-
-      if (reasoningTokens > 0) {
-        const reasoningRateLabel = pricingService.formatRuleRateLabel(pricingService.findTokenRule('reasoning'));
-        lineItems.push({
-          description: `AI Reasoning Tokens (${reasoningTokens.toLocaleString()} tokens @ ${reasoningRateLabel})`,
-          quantity: reasoningTokens,
-          amount_cents: reasoningCents
-        });
-        allocated += reasoningCents;
+      const allocatedAiSum = allocatedAmounts.reduce((sum, amt) => sum + amt, 0);
+      if (allocatedAiSum !== totalAiCents) {
+        throw new Error(
+          `Invoice rounding invariant violation: allocated AI line items (${allocatedAiSum}) !== rounded AI total (${totalAiCents})`
+        );
       }
     }
 
@@ -183,8 +159,101 @@ class InvoiceService {
       });
     }
 
-    const totalAmountCents = lineItems.reduce((sum, item) => sum + item.amount_cents, 0);
+    const totalAmountCents =
+      (shouldIncludeBaseFee && basePlanCents > 0 ? basePlanCents : 0) +
+      (apiCallsUsed > 0 ? apiCallCost : 0) +
+      (aiTokenCategories.length > 0
+        ? this.roundAuthoritativeCents(
+            aiTokenCategories.reduce((sum, c) => sum + c.exactCents, 0)
+          )
+        : 0);
+
+    const lineItemsSum = lineItems.reduce((sum, item) => sum + item.amount_cents, 0);
+    if (lineItemsSum !== totalAmountCents) {
+      throw new Error(
+        `Invoice total invariant violation: line items sum (${lineItemsSum}) !== totalAmountCents (${totalAmountCents})`
+      );
+    }
+
     return { tenant, lineItems, totalAmountCents };
+  }
+
+  /**
+   * Authoritative rounding policy for exact fractional cent totals:
+   * - Accumulate exact precision across all components first.
+   * - Normalize IEEE-754 binary float drift to 12 decimal places.
+   * - Round half-up (Math.round) once to integer cents.
+   *
+   * @param {number} exactCents
+   * @returns {number} Integer cents
+   */
+  roundAuthoritativeCents(exactCents) {
+    if (!Number.isFinite(exactCents) || exactCents < 0) {
+      throw new Error(`Invalid exact cent amount for rounding: ${exactCents}`);
+    }
+    const normalized = Number(exactCents.toFixed(12));
+    return Math.round(normalized);
+  }
+
+  /**
+   * Deterministically allocate a rounded total across exact component amounts
+   * using Largest Remainder (Hamilton) residual allocation.
+   *
+   * Tie-breaking: larger fractional remainder first; on exact ties (within 1e-12),
+   * earlier index in the input array wins deterministically.
+   *
+   * @param {number[]} exactAmounts
+   * @returns {{ exactTotal: number, roundedTotal: number, allocatedAmounts: number[] }}
+   */
+  allocateRoundedCents(exactAmounts) {
+    if (!Array.isArray(exactAmounts) || exactAmounts.length === 0) {
+      return { exactTotal: 0, roundedTotal: 0, allocatedAmounts: [] };
+    }
+
+    const normalizedExact = exactAmounts.map((amt) => {
+      if (!Number.isFinite(amt) || amt < 0) {
+        throw new Error(`Invalid exact component amount: ${amt}`);
+      }
+      return Number(amt.toFixed(12));
+    });
+
+    const exactTotal = Number(
+      normalizedExact.reduce((sum, amt) => sum + amt, 0).toFixed(12)
+    );
+    const roundedTotal = this.roundAuthoritativeCents(exactTotal);
+
+    const floors = normalizedExact.map((amt) => Math.floor(amt));
+    const allocatedAmounts = [...floors];
+    const floorSum = floors.reduce((sum, f) => sum + f, 0);
+    let residual = roundedTotal - floorSum;
+
+    if (residual > 0) {
+      const ranked = normalizedExact
+        .map((amt, index) => ({
+          index,
+          remainder: Number((amt - floors[index]).toFixed(12))
+        }))
+        .sort((a, b) => {
+          const diff = b.remainder - a.remainder;
+          if (Math.abs(diff) > 1e-12) {
+            return diff;
+          }
+          return a.index - b.index;
+        });
+
+      for (let i = 0; i < residual && i < ranked.length; i++) {
+        allocatedAmounts[ranked[i].index] += 1;
+      }
+    }
+
+    const finalSum = allocatedAmounts.reduce((sum, amt) => sum + amt, 0);
+    if (finalSum !== roundedTotal) {
+      throw new Error(
+        `Residual allocation invariant failed: sum (${finalSum}) !== roundedTotal (${roundedTotal})`
+      );
+    }
+
+    return { exactTotal, roundedTotal, allocatedAmounts };
   }
 
   /**

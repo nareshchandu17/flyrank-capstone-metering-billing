@@ -619,7 +619,8 @@ class MeterService {
     tenantId,
     actualTokens,
     metadata = {},
-    responsePayload = null
+    responsePayload = null,
+    overrunPolicy = 'additional_reservation_or_debt'
   }) {
     if (typeof actualTokens !== 'number' || !Number.isInteger(actualTokens) || actualTokens < 0) {
       const err = new Error(`Actual tokens must be a non-negative integer. Received: ${actualTokens}`);
@@ -628,80 +629,195 @@ class MeterService {
     }
 
     const client = await pool.connect();
+    let committed = false;
     try {
       await client.query('BEGIN');
 
-      // Lock reservation row
+      // Serialize reservation creation, expiry, and settlement per tenant
+      await client.query('SELECT pg_advisory_xact_lock(hashtext($1))', [tenantId]);
+
+      // Lock reservation row and evaluate expiry atomically inside the transaction
       const resQuery = await client.query(
-        'SELECT * FROM quota_reservations WHERE id = $1 AND tenant_id = $2 FOR UPDATE',
+        `SELECT *, (expires_at <= CURRENT_TIMESTAMP) AS is_expired
+         FROM quota_reservations
+         WHERE id = $1 AND tenant_id = $2
+         FOR UPDATE`,
         [reservationId, tenantId]
       );
 
       if (resQuery.rows.length === 0) {
-        throw new Error(`Reservation "${reservationId}" not found for tenant`);
+        const err = new Error(`Reservation "${reservationId}" not found for tenant`);
+        err.statusCode = 404;
+        throw err;
       }
 
       const reservation = resQuery.rows[0];
 
       if (reservation.status === 'settled') {
-        // Already settled (idempotent replay)
+        const existingUsage = await client.query(
+          'SELECT * FROM usage_events WHERE tenant_id = $1 AND idempotency_key = $2',
+          [tenantId, reservation.idempotency_key]
+        );
         await client.query('COMMIT');
+        committed = true;
         return {
           status: 'success',
           reservation,
+          usageEvent: existingUsage.rows[0] || null,
+          responsePayload: reservation.response_payload,
           idempotentReplay: true
         };
       }
 
-      // Normalized metadata
-      const normalizedMetadata = this.normalizeMetadataForStorage(reservation.usage_type, metadata);
+      if (reservation.status === 'expired' || (reservation.status === 'pending' && reservation.is_expired)) {
+        if (reservation.status === 'pending') {
+          await client.query(
+            `UPDATE quota_reservations
+             SET status = 'expired',
+                 updated_at = CURRENT_TIMESTAMP
+             WHERE id = $1`,
+            [reservationId]
+          );
+          await client.query('COMMIT');
+          committed = true;
+        }
+        const err = new Error('Reservation expired before settlement and cannot be settled concurrently.');
+        err.statusCode = 409;
+        err.code = 'RESERVATION_EXPIRED';
+        throw err;
+      }
 
-      // Insert into usage_events with idempotency key
+      if (reservation.status !== 'pending') {
+        const err = new Error(`Cannot settle reservation in status "${reservation.status}".`);
+        err.statusCode = 409;
+        err.code = 'RESERVATION_NOT_PENDING';
+        throw err;
+      }
+
+      // Enforce actualTokens against reserved_units with an explicit overrun policy
+      let settlementPolicy = 'within_reservation';
+      let effectiveReservedUnits = reservation.reserved_units;
+      let overrunTokens = 0;
+
+      if (actualTokens > reservation.reserved_units) {
+        const excessTokens = actualTokens - reservation.reserved_units;
+        const extraQuota = await this.checkQuota(client, tenantId, reservation.usage_type, excessTokens);
+
+        if (extraQuota.allowed) {
+          const wouldExceedPlanLimit =
+            extraQuota.quotaInfo &&
+            extraQuota.quotaInfo.currentUsage + excessTokens > extraQuota.quotaInfo.limit;
+          settlementPolicy = wouldExceedPlanLimit ? 'overage_authorized' : 'additional_reservation';
+          effectiveReservedUnits = actualTokens;
+          overrunTokens = wouldExceedPlanLimit ? excessTokens : 0;
+        } else {
+          if (overrunPolicy === 'strict_cap') {
+            const err = new Error(
+              extraQuota.message ||
+                `Actual usage (${actualTokens}) exceeds reserved quota (${reservation.reserved_units}) and no additional quota is available.`
+            );
+            err.statusCode = extraQuota.statusCode || 402;
+            err.code = 'RESERVATION_OVERRUN_REJECTED';
+            err.quotaInfo = extraQuota.quotaInfo;
+            throw err;
+          }
+          // Default explicit policy for already-executed external AI calls: record billable debt
+          settlementPolicy = 'recorded_debt';
+          overrunTokens = excessTokens;
+        }
+      }
+
+      // Never overwrite an existing unrelated usage event on an idempotency collision
+      const collisionCheck = await client.query(
+        `SELECT id FROM usage_events
+         WHERE tenant_id = $1 AND idempotency_key = $2
+         FOR UPDATE`,
+        [tenantId, reservation.idempotency_key]
+      );
+
+      if (collisionCheck.rows.length > 0) {
+        const err = new Error(
+          `Idempotency conflict: usage event with key "${reservation.idempotency_key}" already exists; refusing to overwrite existing billing record.`
+        );
+        err.statusCode = 409;
+        err.code = 'IDEMPOTENCY_CONFLICT';
+        throw err;
+      }
+
+      // Normalize metadata and attach explicit settlement policy details
+      const normalizedMetadata = this.normalizeMetadataForStorage(reservation.usage_type, {
+        ...metadata,
+        settlement_policy: settlementPolicy,
+        reserved_units: reservation.reserved_units,
+        ...(overrunTokens > 0 ? { overrun_tokens: overrunTokens } : {}),
+        ...(settlementPolicy === 'recorded_debt' ? { quota_overrun: true } : {})
+      });
+
+      // Insert into usage_events without ON CONFLICT DO UPDATE
       const usageInsert = await client.query(
         `INSERT INTO usage_events (tenant_id, usage_type, quantity, idempotency_key, metadata)
          VALUES ($1, $2, $3, $4, $5)
-         ON CONFLICT (tenant_id, idempotency_key) DO UPDATE
-           SET quantity = EXCLUDED.quantity,
-               metadata = EXCLUDED.metadata
          RETURNING *`,
         [tenantId, reservation.usage_type, actualTokens, reservation.idempotency_key, JSON.stringify(normalizedMetadata)]
       );
 
-      // Attach usage_recorded to responsePayload before persisting so idempotent replays match exactly
+      // Attach usage_recorded and settlement policy to responsePayload before persisting
       let finalResponsePayload = responsePayload;
       if (finalResponsePayload && typeof finalResponsePayload === 'object') {
         finalResponsePayload = {
           ...finalResponsePayload,
           billing_info: {
             ...(finalResponsePayload.billing_info || {}),
+            reserved_tokens: effectiveReservedUnits,
+            settlement_policy: settlementPolicy,
+            ...(overrunTokens > 0 ? { overrun_tokens: overrunTokens } : {}),
             usage_recorded: usageInsert.rows[0]
           }
         };
       }
 
+      const mergedResMetadata = {
+        ...(reservation.metadata && typeof reservation.metadata === 'object' ? reservation.metadata : {}),
+        settlement_policy: settlementPolicy,
+        overrun_tokens: overrunTokens
+      };
+
       // Update reservation to 'settled'
       const updateRes = await client.query(
         `UPDATE quota_reservations
          SET status = 'settled',
-             actual_units = $1,
-             response_payload = $2,
+             reserved_units = $1,
+             actual_units = $2,
+             response_payload = $3,
+             metadata = $4,
              updated_at = CURRENT_TIMESTAMP
-         WHERE id = $3
+         WHERE id = $5
          RETURNING *`,
-        [actualTokens, finalResponsePayload ? JSON.stringify(finalResponsePayload) : null, reservationId]
+        [
+          effectiveReservedUnits,
+          actualTokens,
+          finalResponsePayload ? JSON.stringify(finalResponsePayload) : null,
+          JSON.stringify(mergedResMetadata),
+          reservationId
+        ]
       );
 
       await client.query('COMMIT');
+      committed = true;
 
       return {
         status: 'success',
         usageEvent: usageInsert.rows[0],
         reservation: updateRes.rows[0],
-        responsePayload: finalResponsePayload
+        responsePayload: finalResponsePayload,
+        settlementPolicy,
+        overrunTokens
       };
 
     } catch (error) {
-      await client.query('ROLLBACK');
+      if (!committed) {
+        await client.query('ROLLBACK');
+      }
       throw error;
     } finally {
       client.release();

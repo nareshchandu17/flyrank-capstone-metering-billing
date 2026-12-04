@@ -1,6 +1,7 @@
 const { pool, resetDatabase } = require('../helpers/db');
 const { createTestPlan, createTestTenant } = require('../helpers/fixtures');
 const meterService = require('../../src/services/meterService');
+const notificationService = require('../../src/services/notificationService');
 
 describe('Integration Tests: Quota Enforcement and Concurrency', () => {
   let strictPlan;
@@ -8,6 +9,8 @@ describe('Integration Tests: Quota Enforcement and Concurrency', () => {
 
   beforeEach(async () => {
     await resetDatabase();
+    jest.restoreAllMocks();
+    jest.spyOn(notificationService, 'dispatchUsageAlert').mockResolvedValue({ success: true });
     strictPlan = await createTestPlan({
       name: `Strict Quota Plan ${Date.now()}`,
       apiCallsLimit: 10,

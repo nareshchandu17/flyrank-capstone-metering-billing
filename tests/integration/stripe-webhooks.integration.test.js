@@ -205,4 +205,170 @@ describe('Integration Tests: Stripe Webhooks and Lifecycle', () => {
     const checkRes = await pool.query('SELECT status FROM webhook_events WHERE stripe_event_id = $1', [eventId]);
     expect(checkRes.rows[0].status).toBe('processed');
   });
+
+  test('8. Delayed payment: checkout.session.completed (unpaid) withholds provisioning until async_payment_succeeded', async () => {
+    const freePlanRes = await pool.query("SELECT id FROM plans WHERE name = 'Free'");
+    const proPlanRes = await pool.query("SELECT id FROM plans WHERE name = 'Pro'");
+    const freePlanId = freePlanRes.rows[0].id;
+    const proPlanId = proPlanRes.rows[0].id;
+
+    // Ensure tenant starts on Free plan with a pending checkout session
+    await pool.query('UPDATE tenants SET plan_id = $1 WHERE id = $2', [freePlanId, tenant.id]);
+    const sessionId = `cs_async_ok_${Date.now()}`;
+    const subId = `sub_async_ok_${Date.now()}`;
+    await pool.query(
+      `INSERT INTO checkout_sessions (tenant_id, plan_name, stripe_session_id, status, expires_at)
+       VALUES ($1, 'Pro', $2, 'pending', NOW() + INTERVAL '1 hour')`,
+      [tenant.id, sessionId]
+    );
+
+    // 1. checkout.session.completed with payment_status: 'unpaid'
+    const completedEvent = createMockStripeEvent({
+      id: `evt_unpaid_${Date.now()}`,
+      type: 'checkout.session.completed',
+      data: {
+        id: sessionId,
+        customer: tenant.stripe_customer_id,
+        client_reference_id: tenant.id,
+        subscription: subId,
+        payment_status: 'unpaid',
+        metadata: { tenant_id: tenant.id, plan_name: 'Pro' }
+      }
+    });
+    const payload1 = JSON.stringify(completedEvent);
+    const sig1 = generateStripeSignature(payload1, secret).header;
+
+    const res1 = await request(app)
+      .post('/api/stripe/webhooks')
+      .set('Content-Type', 'application/json')
+      .set('stripe-signature', sig1)
+      .send(payload1);
+    expect(res1.status).toBe(200);
+
+    // Tenant MUST still be on Free plan, session still pending, subscription incomplete
+    const tenantAfterUnpaid = await pool.query('SELECT plan_id FROM tenants WHERE id = $1', [tenant.id]);
+    expect(tenantAfterUnpaid.rows[0].plan_id).toBe(freePlanId);
+
+    const sessionAfterUnpaid = await pool.query(
+      'SELECT status FROM checkout_sessions WHERE stripe_session_id = $1',
+      [sessionId]
+    );
+    expect(sessionAfterUnpaid.rows[0].status).toBe('pending');
+
+    const subAfterUnpaid = await pool.query(
+      'SELECT status FROM subscriptions WHERE stripe_subscription_id = $1',
+      [subId]
+    );
+    expect(subAfterUnpaid.rows[0].status).toBe('incomplete');
+
+    // 2. checkout.session.async_payment_succeeded arrives later
+    const asyncSucceededEvent = createMockStripeEvent({
+      id: `evt_async_ok_${Date.now()}`,
+      type: 'checkout.session.async_payment_succeeded',
+      data: {
+        id: sessionId,
+        customer: tenant.stripe_customer_id,
+        client_reference_id: tenant.id,
+        subscription: subId,
+        payment_status: 'paid',
+        metadata: { tenant_id: tenant.id, plan_name: 'Pro' }
+      }
+    });
+    const payload2 = JSON.stringify(asyncSucceededEvent);
+    const sig2 = generateStripeSignature(payload2, secret).header;
+
+    const res2 = await request(app)
+      .post('/api/stripe/webhooks')
+      .set('Content-Type', 'application/json')
+      .set('stripe-signature', sig2)
+      .send(payload2);
+    expect(res2.status).toBe(200);
+
+    const tenantAfterPaid = await pool.query('SELECT plan_id FROM tenants WHERE id = $1', [tenant.id]);
+    expect(tenantAfterPaid.rows[0].plan_id).toBe(proPlanId);
+
+    const sessionAfterPaid = await pool.query(
+      'SELECT status FROM checkout_sessions WHERE stripe_session_id = $1',
+      [sessionId]
+    );
+    expect(sessionAfterPaid.rows[0].status).toBe('completed');
+
+    const subAfterPaid = await pool.query(
+      'SELECT status FROM subscriptions WHERE stripe_subscription_id = $1',
+      [subId]
+    );
+    expect(subAfterPaid.rows[0].status).toBe('active');
+  });
+
+  test('9. Delayed payment: checkout.session.async_payment_failed cancels session, marks subscription incomplete_expired, and never upgrades tenant', async () => {
+    const freePlanRes = await pool.query("SELECT id FROM plans WHERE name = 'Free'");
+    const freePlanId = freePlanRes.rows[0].id;
+
+    await pool.query('UPDATE tenants SET plan_id = $1 WHERE id = $2', [freePlanId, tenant.id]);
+    const sessionId = `cs_async_fail_${Date.now()}`;
+    const subId = `sub_async_fail_${Date.now()}`;
+    await pool.query(
+      `INSERT INTO checkout_sessions (tenant_id, plan_name, stripe_session_id, status, expires_at)
+       VALUES ($1, 'Pro', $2, 'pending', NOW() + INTERVAL '1 hour')`,
+      [tenant.id, sessionId]
+    );
+
+    // 1. Initial unpaid checkout.session.completed
+    const unpaidEvent = createMockStripeEvent({
+      id: `evt_unpaid_fail_${Date.now()}`,
+      type: 'checkout.session.completed',
+      data: {
+        id: sessionId,
+        customer: tenant.stripe_customer_id,
+        client_reference_id: tenant.id,
+        subscription: subId,
+        payment_status: 'unpaid',
+        metadata: { tenant_id: tenant.id, plan_name: 'Pro' }
+      }
+    });
+    const payload1 = JSON.stringify(unpaidEvent);
+    await request(app)
+      .post('/api/stripe/webhooks')
+      .set('Content-Type', 'application/json')
+      .set('stripe-signature', generateStripeSignature(payload1, secret).header)
+      .send(payload1)
+      .expect(200);
+
+    // 2. Async payment fails
+    const failEvent = createMockStripeEvent({
+      id: `evt_async_fail_${Date.now()}`,
+      type: 'checkout.session.async_payment_failed',
+      data: {
+        id: sessionId,
+        customer: tenant.stripe_customer_id,
+        client_reference_id: tenant.id,
+        subscription: subId,
+        payment_status: 'unpaid',
+        metadata: { tenant_id: tenant.id, plan_name: 'Pro' }
+      }
+    });
+    const payload2 = JSON.stringify(failEvent);
+    const res2 = await request(app)
+      .post('/api/stripe/webhooks')
+      .set('Content-Type', 'application/json')
+      .set('stripe-signature', generateStripeSignature(payload2, secret).header)
+      .send(payload2);
+    expect(res2.status).toBe(200);
+
+    // Tenant remains on Free plan
+    const tenantAfterFail = await pool.query('SELECT plan_id FROM tenants WHERE id = $1', [tenant.id]);
+    expect(tenantAfterFail.rows[0].plan_id).toBe(freePlanId);
+
+    const sessionAfterFail = await pool.query(
+      'SELECT status FROM checkout_sessions WHERE stripe_session_id = $1',
+      [sessionId]
+    );
+    expect(sessionAfterFail.rows[0].status).toBe('cancelled');
+
+    const subAfterFail = await pool.query(
+      'SELECT status FROM subscriptions WHERE stripe_subscription_id = $1',
+      [subId]
+    );
+    expect(subAfterFail.rows[0].status).toBe('incomplete_expired');
+  });
 });
