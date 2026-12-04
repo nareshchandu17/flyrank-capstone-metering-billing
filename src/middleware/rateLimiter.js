@@ -77,17 +77,23 @@ function createRateLimiters(options = {}) {
 
       client.on('close', () => {
         state.redisConnected = false;
-        console.warn('[RateLimiter] Redis connection closed.');
+        if (!state.closing) {
+          console.warn('[RateLimiter] Redis connection closed.');
+        }
       });
 
       client.on('reconnecting', () => {
         state.redisConnected = false;
-        console.warn('[RateLimiter] Redis reconnecting...');
+        if (!state.closing) {
+          console.warn('[RateLimiter] Redis reconnecting...');
+        }
       });
 
       client.on('end', () => {
         state.redisConnected = false;
-        console.error('[RateLimiter] Redis connection ended.');
+        if (!state.closing) {
+          console.error('[RateLimiter] Redis connection ended.');
+        }
       });
 
       client.on('error', (err) => {
@@ -275,17 +281,29 @@ function createRateLimiters(options = {}) {
     },
     close: async () => {
       if (state.client) {
+        state.closing = true;
+        const client = state.client;
+        const waitForEnd = (client.status && client.status !== 'end' && typeof client.once === 'function')
+          ? new Promise((resolve) => {
+              const t = setTimeout(resolve, 300);
+              client.once('end', () => {
+                clearTimeout(t);
+                resolve();
+              });
+            })
+          : Promise.resolve();
         try {
-          if (state.client.status === 'ready') {
-            await state.client.quit();
-          } else if (typeof state.client.disconnect === 'function') {
-            state.client.disconnect();
+          if (client.status === 'ready') {
+            await client.quit();
+          } else if (typeof client.disconnect === 'function') {
+            client.disconnect();
           }
         } catch (_) {
-          if (typeof state.client.disconnect === 'function') {
-            state.client.disconnect();
+          if (typeof client.disconnect === 'function') {
+            client.disconnect();
           }
         }
+        await waitForEnd;
       }
     },
     waitForReady: async (timeoutMs = 15000) => {

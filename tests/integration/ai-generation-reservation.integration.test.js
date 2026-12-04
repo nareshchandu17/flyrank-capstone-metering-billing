@@ -217,20 +217,20 @@ describe('Integration Tests: AI Generation Quota Reservation & Settlement', () =
 
   test('6. Concurrent reservations serialize safely: 5 parallel requests with budget 110 against limit 200 allow only 1', async () => {
     const spy = jest.spyOn(aiService, 'generateCompletion').mockImplementation(async () => {
-      // Simulate brief provider latency so reservations overlap in-flight
-      await new Promise((r) => setTimeout(r, 80));
+      // Simulate provider latency and consume 110 tokens so remaining quota (90) cannot fit another 108-token budget
+      await new Promise((r) => setTimeout(r, 200));
       return {
         provider: 'mock-provider',
         model: 'gpt-test',
         text: 'Concurrent response',
         tokens: {
-          input_tokens: 10,
+          input_tokens: 50,
           cached_input_tokens: 0,
-          output_tokens: 20,
+          output_tokens: 60,
           reasoning_tokens: 0,
-          total_tokens: 30
+          total_tokens: 110
         },
-        latency_ms: 80
+        latency_ms: 200
       };
     });
 
