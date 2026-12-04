@@ -21,6 +21,12 @@ process.env.RATE_LIMIT_FAILURE_POLICY =
 // Set REDIS_URL to empty string so dotenv.config() will not inject external cloud Redis into tests
 process.env.REDIS_URL = '';
 
+// Ensure Stripe test-mode defaults exist in CI environments without a .env file
+process.env.STRIPE_SECRET_KEY =
+  process.env.STRIPE_SECRET_KEY || 'sk_test_ci_placeholder_key_for_hmac_tests';
+process.env.STRIPE_WEBHOOK_SECRET =
+  process.env.STRIPE_WEBHOOK_SECRET || 'whsec_test_ci_secret';
+
 // Generate isolated RSA keys for JWT verification tests.
 // This test-only public key is accepted by auth.js only in NODE_ENV=test.
 const { publicKey, privateKey } = crypto.generateKeyPairSync('rsa', {
